@@ -1,0 +1,34 @@
+{
+  "name": "meshcore-virtual-companion",
+  "version": "1.0.0",
+  "description": "Private LAN-hosted virtual companion using the authorized MeshCore MQTT bridge.",
+  "main": "index.js",
+  "directories": {
+    "test": "test"
+  },
+  "scripts": {
+    "test": "node --test",
+    "start": "node src/main.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nasticmc/meshcore-virtual-companion.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "bugs": {
+    "url": "https://github.com/nasticmc/meshcore-virtual-companion/issues"
+  },
+  "homepage": "https://github.com/nasticmc/meshcore-virtual-companion#readme",
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "mqtt": "^5.16.1"
+  },
+  "devDependencies": {
+    "aedes": "^1.2.0"
+  }
+}
