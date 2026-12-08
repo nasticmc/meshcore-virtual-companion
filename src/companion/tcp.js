@@ -1,0 +1,68 @@
+// TCP transport for the companion protocol, matching the firmware's
+// SerialWifiInterface: app->radio frames are '<' + uint16 LE length + data,
+// radio->app frames are '>' + uint16 LE length + data. Like the firmware, only one
+// app is served at a time; a new connection replaces the previous one.
+import net from 'node:net';
+import { MAX_FRAME_SIZE } from './protocol.js';
+
+export class FrameDecoder {
+  constructor(onFrame) { this.onFrame = onFrame; this.buffer = Buffer.alloc(0); }
+  push(chunk) {
+    this.buffer = this.buffer.length ? Buffer.concat([this.buffer, chunk]) : chunk;
+    while (this.buffer.length >= 3) {
+      const type = this.buffer[0], length = this.buffer.readUInt16LE(1);
+      if (this.buffer.length < 3 + length) break;
+      const frame = Buffer.from(this.buffer.subarray(3, 3 + length));
+      this.buffer = this.buffer.subarray(3 + length);
+      // skip frames of the wrong direction or that exceed the firmware's frame size
+      if (type === 0x3c && length > 0 && length <= MAX_FRAME_SIZE) this.onFrame(frame);
+    }
+  }
+}
+
+export function encodeFrame(frame, direction = 0x3e) {
+  const header = Buffer.from([direction, frame.length & 0xff, frame.length >> 8]);
+  return Buffer.concat([header, frame]);
+}
+
+export class CompanionTcpServer {
+  constructor(companion, { host = '127.0.0.1', port = 5000, log = () => {} } = {}) {
+    this.companion = companion; this.host = host; this.port = port; this.log = log;
+    this.active = null;
+    this.server = net.createServer(socket => this.accept(socket));
+  }
+
+  accept(socket) {
+    socket.setNoDelay(true);
+    socket.setKeepAlive(true, 30_000);
+    if (this.active) { this.log('New app connection replaces the previous one'); this.active.destroy(); }
+    const peer = `${socket.remoteAddress}:${socket.remotePort}`;
+    const client = { writeFrame: frame => { if (!socket.destroyed) socket.write(encodeFrame(frame)); } };
+    const decoder = new FrameDecoder(frame => this.companion.handleFrame(frame));
+    this.active = socket;
+    this.companion.attachClient(client);
+    this.log(`App connected from ${peer}`);
+    socket.on('data', chunk => {
+      try { decoder.push(chunk); } catch (error) { this.log(`Dropping ${peer}: ${error.message}`); socket.destroy(); }
+      if (decoder.buffer.length > 4 * (MAX_FRAME_SIZE + 3) + 65538) socket.destroy();
+    });
+    socket.on('error', () => {});
+    socket.on('close', () => {
+      this.companion.detachClient(client);
+      if (this.active === socket) this.active = null;
+      this.log(`App disconnected from ${peer}`);
+    });
+  }
+
+  listen() {
+    return new Promise((resolve, reject) => {
+      this.server.once('error', reject);
+      this.server.listen(this.port, this.host, () => { this.server.off('error', reject); resolve(this.server.address()); });
+    });
+  }
+
+  close() {
+    this.active?.destroy();
+    return new Promise(resolve => (this.server.listening ? this.server.close(() => resolve()) : resolve()));
+  }
+}

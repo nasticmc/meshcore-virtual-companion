@@ -1,14 +1,15 @@
 {
   "name": "meshcore-virtual-companion",
   "version": "1.0.0",
-  "description": "Private LAN-hosted virtual companion using the authorized MeshCore MQTT bridge.",
+  "description": "Software MeshCore companion: speaks the companion TCP protocol to MeshCore apps and uses an MQTT bridge instead of a LoRa radio.",
   "main": "index.js",
   "directories": {
     "test": "test"
   },
   "scripts": {
     "test": "node --test",
-    "start": "node src/main.js"
+    "start": "node src/main.js",
+    "companion": "node src/companion-main.js"
   },
   "repository": {
     "type": "git",
