@@ -34,6 +34,7 @@ if ($service) {
   Write-Host "Removed the $ServiceName service"
 }
 Get-NetFirewallRule -Name 'MeshCoreCompanion-TCP' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\MeshCore Companion.url')
 
 # This script may be running from the install folder: remove it from elsewhere.
 Set-Location $env:TEMP

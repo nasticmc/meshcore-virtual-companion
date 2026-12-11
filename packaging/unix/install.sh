@@ -4,27 +4,32 @@
 #
 #   sudo ./install.sh [options]
 #
-# Run it again to upgrade: the binary is replaced and the configuration and
-# state (the node's identity) are kept.
+# Then finish the setup in the settings page, http://localhost:5050, which
+# it opens on macOS. Run it again to upgrade: the binary is replaced and the
+# configuration and state (the node's identity) are kept.
 #
 # Options:
+#   --ask               Answer the setup questions in this terminal instead of
+#                       the settings page (handy on a computer without a screen).
 #   --user NAME         Account the service runs as. Linux default: "meshcore",
 #                       created if needed. macOS default: the user running sudo.
-#   --non-interactive   Do not ask questions. Settings for a new configuration
-#                       come from MQTT_URL, BRIDGE_SECRET, MQTT_USERNAME,
-#                       MQTT_PASSWORD, ENABLE_SEND, TCP_PORT and TCP_ALLOW in the
-#                       environment (sudo -E or sudo VAR=value ./install.sh).
 #   --no-firewall       Do not open the port in the host firewall.
 #   --no-start          Install and enable, but do not start now.
+#   --no-open           Do not open the settings page in a browser.
+#
+# A new configuration also takes MQTT_URL, BRIDGE_SECRET, MQTT_USERNAME,
+# MQTT_PASSWORD, ENABLE_SEND, TCP_PORT and TCP_ALLOW from the environment
+# (sudo VAR=value ./install.sh).
 set -eu
 
 NAME=meshcore-companion
 HERE=$(cd "$(dirname "$0")" && pwd)
 OS=$(uname -s)
 RUN_USER=""
-INTERACTIVE=1
+INTERACTIVE=0
 FIREWALL=1
 START=1
+OPEN=1
 
 die() { echo "Error: $*" >&2; exit 1; }
 say() { echo "==> $*"; }
@@ -32,17 +37,19 @@ say() { echo "==> $*"; }
 while [ $# -gt 0 ]; do
   case $1 in
     --user) [ $# -ge 2 ] || die "--user needs a name"; RUN_USER=$2; shift 2 ;;
+    --ask) INTERACTIVE=1; shift ;;
     --non-interactive) INTERACTIVE=0; shift ;;
+    --no-open) OPEN=0; shift ;;
     --no-firewall) FIREWALL=0; shift ;;
     --no-start) START=0; shift ;;
-    -h|--help) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option $1 (see --help)" ;;
   esac
 done
 
 [ "$(id -u)" -eq 0 ] || die "run this as root: sudo $0"
 [ -x "$HERE/$NAME" ] || die "$HERE/$NAME not found: run install.sh from the extracted release folder"
-[ -t 0 ] || INTERACTIVE=0
+[ "$INTERACTIVE" -eq 0 ] || [ -t 0 ] || die "--ask needs a terminal"
 
 case $OS in
   Linux)
@@ -122,7 +129,7 @@ if [ -f "$CONF" ]; then
   say "Keeping the existing configuration $CONF"
 else
   say "Creating $CONF"
-  [ "$INTERACTIVE" -eq 1 ] && echo "Answer a few questions (Enter accepts the value in brackets). You can edit $CONF later."
+  if [ "$INTERACTIVE" -eq 1 ]; then echo "Answer a few questions (Enter accepts the value in brackets). You can change them later in the settings page."; fi
   ask MQTT_URL "MQTT broker URL (mqtt://host:1883 or mqtts://host:8883)" ""
   ask MQTT_USERNAME "MQTT username" ""
   ask_secret MQTT_PASSWORD "MQTT password"
@@ -137,8 +144,9 @@ else
   (
   umask 077
   {
-    echo "# MeshCore virtual companion settings: see companion.env.example in the release"
-    echo "# for every option. Restart the service after editing this file."
+    echo "# MeshCore virtual companion settings. Change them in the settings page,"
+    echo "# http://localhost:5050, or edit this file and restart the service."
+    echo "# companion.env.example in the release lists every option."
     echo "MQTT_URL=$(quote "$MQTT_URL")"
     echo "MQTT_USERNAME=$(quote "$MQTT_USERNAME")"
     echo "MQTT_PASSWORD=$(quote "$MQTT_PASSWORD")"
@@ -152,15 +160,22 @@ else
     echo ""
     echo "STATE_DIR=$STATE"
     if [ -n "$LOG" ]; then echo "LOG_FILE=$LOG"; fi
+    echo ""
+    echo "# Settings page, on this computer only"
+    echo "UI_PORT=5050"
   } > "$CONF.tmp"
   )
   mv "$CONF.tmp" "$CONF"
 fi
-# Readable by the service account only (and root).
-if [ "$OS" = Linux ]; then chown "root:$RUN_GROUP" "$CONF"; chmod 0640 "$CONF"; else chown "$RUN_USER:$RUN_GROUP" "$CONF"; chmod 0600 "$CONF"; fi
+# Owned by the service account, which saves changes from the settings page.
+chown "$RUN_USER:$RUN_GROUP" "$CONF"
+chmod 0600 "$CONF"
+if [ "$OS" = Linux ]; then chown "$RUN_USER:$RUN_GROUP" "$CONF_DIR"; chmod 0700 "$CONF_DIR"; fi
 
 setting() { sed -n "s/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}$1[[:space:]]*=[[:space:]]*//p" "$CONF" | tail -n 1 | sed "s/^[\"']\(.*\)[\"']\$/\1/"; }
 PORT=$(setting TCP_PORT); [ -n "$PORT" ] || PORT=5000
+UI_PORT=$(setting UI_PORT); [ -n "$UI_PORT" ] || UI_PORT=5050
+URL="http://localhost:$UI_PORT"
 CONFIGURED=1
 [ -n "$(setting MQTT_URL)" ] || CONFIGURED=0
 
@@ -175,6 +190,31 @@ mv -f "$BIN.new" "$BIN"
 [ -f "$HERE/VERSION" ] && cp "$HERE/VERSION" "$BIN_DIR/VERSION"
 cp "$HERE/uninstall.sh" "$BIN_DIR/uninstall.sh"
 chmod 0755 "$BIN_DIR/uninstall.sh"
+
+# A "MeshCore Companion" launcher that opens the settings page.
+if [ "$OS" = Linux ]; then
+  if [ -d /usr/share/applications ]; then
+    if [ -f "$HERE/meshcore-companion.png" ] && [ -d /usr/share/pixmaps ]; then install -m 0644 "$HERE/meshcore-companion.png" /usr/share/pixmaps/meshcore-companion.png; fi
+    cat > /usr/share/applications/meshcore-companion.desktop <<EOF
+[Desktop Entry]
+Type=Application
+Name=MeshCore Companion
+Comment=Settings and status of the MeshCore virtual companion
+Exec=xdg-open $URL
+Icon=meshcore-companion
+Terminal=false
+Categories=Network;
+EOF
+    chmod 0644 /usr/share/applications/meshcore-companion.desktop
+  fi
+else
+  cat > "/Applications/MeshCore Companion.webloc" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>URL</key><string>$URL</string></dict></plist>
+EOF
+  chmod 0644 "/Applications/MeshCore Companion.webloc"
+fi
 [ "$OS" = Darwin ] && xattr -dr com.apple.quarantine "$BIN" 2>/dev/null || true
 
 mkdir -p "$STATE"
@@ -196,6 +236,7 @@ Type=simple
 User=$RUN_USER
 Group=$RUN_GROUP
 ExecStart=$BIN --config $CONF
+ReadWritePaths=$CONF_DIR
 Restart=always
 RestartSec=5
 StateDirectory=meshcore-companion
@@ -218,7 +259,7 @@ WantedBy=multi-user.target
 EOF
   systemctl daemon-reload
   systemctl enable "$NAME" >/dev/null 2>&1
-  if [ "$START" -eq 1 ] && [ "$CONFIGURED" -eq 1 ]; then systemctl restart "$NAME"; fi
+  if [ "$START" -eq 1 ]; then systemctl restart "$NAME"; fi
 else
   say "Installing the launchd daemon $LABEL"
   mkdir -p "$LOG_DIR"
@@ -250,7 +291,7 @@ else
 EOF
   chown root:wheel "$PLIST"
   chmod 0644 "$PLIST"
-  if [ "$START" -eq 1 ] && [ "$CONFIGURED" -eq 1 ]; then
+  if [ "$START" -eq 1 ]; then
     launchctl enable "system/$LABEL"
     launchctl bootstrap system "$PLIST"
   fi
@@ -283,21 +324,20 @@ fi
 
 # --- result ----------------------------------------------------------------
 echo
-if [ "$CONFIGURED" -eq 0 ]; then
-  echo "Installed, but MQTT_URL is not set. Edit $CONF, then start the service:"
-  if [ "$OS" = Linux ]; then echo "  sudo systemctl restart $NAME"; else echo "  sudo launchctl bootstrap system $PLIST"; fi
-  exit 0
-fi
 if [ "$START" -eq 0 ]; then
-  echo "Installed and enabled at boot. It starts with the next boot."
+  echo "Installed and enabled at boot. It starts with the next boot; then open $URL to set it up."
   exit 0
 fi
-sleep 3
+# Wait for the settings page to answer.
+i=0
+while [ $i -lt 20 ] && ! curl -fsS -o /dev/null "http://127.0.0.1:$UI_PORT/api/status" 2>/dev/null; do sleep 1; i=$((i + 1)); done
 if [ "$OS" = Linux ]; then
   if systemctl is-active --quiet "$NAME"; then say "The service is running and starts at boot."; else echo "The service did not start:"; fi
   journalctl -u "$NAME" -n 12 --no-pager -o cat 2>/dev/null || true
   cat <<EOF
 
+Settings page: $URL
+  From another computer: ssh -L $UI_PORT:localhost:$UI_PORT <user>@<this computer>, then open $URL there.
 Configuration: $CONF
 State (back up identity.key): $STATE
 Logs:     journalctl -u $NAME -f
@@ -313,12 +353,21 @@ else
   tail -n 12 "$LOG" 2>/dev/null | cut -d' ' -f2- || true
   cat <<EOF
 
+Settings page: $URL  (also "MeshCore Companion" in Applications)
 Configuration: $CONF
 State (back up identity.key): $STATE
 Logs:     tail -f "$LOG"
 Restart:  sudo launchctl kickstart -k system/$LABEL
 Remove:   sudo "$BIN_DIR/uninstall.sh"
 EOF
+  # Open the settings page in the browser of the user who ran sudo.
+  if [ "$OPEN" -eq 1 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+    launchctl asuser "$(id -u "$SUDO_USER")" sudo -u "$SUDO_USER" open "$URL" >/dev/null 2>&1 || true
+  fi
 fi
 echo
-echo "In the MeshCore app, add a TCP/WiFi connection to this computer's LAN address, port $PORT."
+if [ "$CONFIGURED" -eq 0 ]; then
+  echo "Next: open $URL to enter your MQTT bridge details."
+else
+  echo "In the MeshCore app, add a TCP/WiFi connection to this computer's LAN address, port $PORT."
+fi

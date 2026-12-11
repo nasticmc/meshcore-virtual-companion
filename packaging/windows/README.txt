@@ -9,10 +9,12 @@ Install as a Windows service that starts at boot:
 
     Double-click install.cmd (it asks for administrator rights)
 
-It asks for the MQTT broker URL, credentials and bridge secret, registers the
-"MeshCoreCompanion" service, allows the port from private networks in Windows
-Defender Firewall, starts the service and shows its log. Run it again from a
-newer release to upgrade; the settings and the node's identity are kept.
+It registers the "MeshCoreCompanion" service, allows it through Windows
+Defender Firewall for private networks, starts it and opens the settings page,
+http://localhost:5050, where you enter the MQTT broker URL, login and bridge
+secret. "MeshCore Companion" in the Start menu opens that page later. Run the
+installer again from a newer release to upgrade; the settings and the node's
+identity are kept.
 
 Remove it with uninstall.cmd (keeps settings and identity), or from PowerShell:
 uninstall.ps1 -Purge to delete them too.
@@ -24,7 +26,8 @@ Files
   Log               C:\ProgramData\MeshCoreCompanion\logs\companion.log
 
 C:\ProgramData\MeshCoreCompanion is readable only by SYSTEM and Administrators.
-Edit companion.env as administrator, then: Restart-Service MeshCoreCompanion
+Change settings in the settings page, or edit companion.env as administrator,
+then: Restart-Service MeshCoreCompanion
 Back up the state folder: identity.key in it IS the node's identity.
 
 The network must be set to Private (not Public) in Windows settings for apps on

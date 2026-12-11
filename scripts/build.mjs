@@ -157,11 +157,21 @@ async function packageTarget(target, exe, version) {
     return archive;
   }
   copyDir(join(root, 'packaging', 'unix'), stage);
-  for (const file of ['install.sh', 'uninstall.sh', basename(exe)]) chmodSync(join(stage, file), 0o755);
+  copyFileSync(join(root, 'src', 'ui', 'assets', 'logo.png'), join(stage, 'meshcore-companion.png'));
+  const executables = ['install.sh', 'uninstall.sh', basename(exe)];
+  if (os === 'darwin') { copyDir(join(root, 'packaging', 'macos'), stage); executables.push('Install.command'); }
+  for (const file of executables) chmodSync(join(stage, file), 0o755);
   const archive = join(dist, `${name}.tar.gz`);
   const owner = platform() === 'darwin' ? ['--uid', '0', '--gid', '0'] : ['--owner=0', '--group=0', '--numeric-owner'];
   execFileSync('tar', [...owner, '-czf', archive, name], { cwd: join(dist, 'stage') });
   return archive;
+}
+
+// The settings page's files, embedded in the bundle as base64.
+function uiAssets() {
+  const dir = join(root, 'src', 'ui', 'assets');
+  const files = Object.fromEntries(readdirSync(dir).map(name => [name, readFileSync(join(dir, name)).toString('base64')]));
+  return JSON.stringify(files);
 }
 
 async function main() {
@@ -173,7 +183,7 @@ async function main() {
   await build({
     entryPoints: [join(root, 'src', 'bin.js')],
     bundle: true, platform: 'node', format: 'cjs', target: 'node20', outfile: bundle,
-    define: { __APP_VERSION__: JSON.stringify(options.version), 'import.meta.url': 'undefined' },
+    define: { __APP_VERSION__: JSON.stringify(options.version), __UI_ASSETS__: uiAssets(), 'import.meta.url': 'undefined' },
     banner: { js: `// MeshCore virtual companion ${options.version}. Run with Node.js 20 or later: node ${NAME}.cjs --config FILE` },
     legalComments: 'eof', logLevel: 'warning',
   });

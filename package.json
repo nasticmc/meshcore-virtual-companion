@@ -1,6 +1,6 @@
 {
   "name": "meshcore-virtual-companion",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Software MeshCore companion: speaks the companion TCP protocol to MeshCore apps and uses an MQTT bridge instead of a LoRa radio.",
   "main": "index.js",
   "directories": {

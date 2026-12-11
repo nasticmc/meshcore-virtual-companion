@@ -39,6 +39,7 @@ case $(uname -s) in
       firewall-cmd --reload >/dev/null 2>&1 || true
     fi
     rm -rf /opt/meshcore-companion
+    rm -f /usr/share/applications/meshcore-companion.desktop /usr/share/pixmaps/meshcore-companion.png
     if [ "$PURGE" -eq 1 ]; then
       rm -rf /etc/meshcore-companion /var/lib/meshcore-companion
       echo "Removed the configuration and state"
@@ -53,10 +54,12 @@ case $(uname -s) in
     rm -f "/Library/LaunchDaemons/$LABEL.plist"
     FW=/usr/libexec/ApplicationFirewall/socketfilterfw
     [ -x "$FW" ] && "$FW" --remove "$BASE/bin/$NAME" >/dev/null 2>&1 || true
-    rm -rf "$BASE/bin"
+    # Literal paths, so a removal can never depend on a variable's value.
+    rm -rf "/Library/Application Support/MeshCoreCompanion/bin"
+    rm -f "/Applications/MeshCore Companion.webloc"
     echo "Removed the launchd daemon $LABEL"
     if [ "$PURGE" -eq 1 ]; then
-      rm -rf "$BASE" /Library/Logs/MeshCoreCompanion
+      rm -rf "/Library/Application Support/MeshCoreCompanion" /Library/Logs/MeshCoreCompanion
       echo "Removed the configuration, state and logs"
     else
       echo "Kept \"$BASE\" (configuration and state) and /Library/Logs/MeshCoreCompanion (use --purge to delete them)"

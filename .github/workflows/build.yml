@@ -146,13 +146,19 @@ jobs:
         run: |
           tar -xzf "dist/meshcore-companion-$VERSION-linux-x64.tar.gz"
           cd "meshcore-companion-$VERSION-linux-x64"
-          sudo MQTT_URL=mqtt://127.0.0.1:1 BRIDGE_SECRET=ci ./install.sh --non-interactive
+          sudo ./install.sh
           systemctl is-enabled meshcore-companion
           systemctl is-active meshcore-companion
           test "$(/opt/meshcore-companion/meshcore-companion --version)" = "$VERSION"
-          sudo stat -c '%U %a %n' /opt/meshcore-companion /etc/meshcore-companion/companion.env /var/lib/meshcore-companion
+          test -f /usr/share/applications/meshcore-companion.desktop
+      - name: Finish the setup in the settings page
+        run: |
+          # The broker address is unreachable on purpose: the companion must still start.
+          node scripts/setup-via-page.mjs 5050 MQTT_URL=mqtt://127.0.0.1:1 BRIDGE_SECRET=ci
+          sudo grep -q '^MQTT_URL=mqtt://127.0.0.1:1$' /etc/meshcore-companion/companion.env
+          sudo stat -c '%U %a %n' /opt/meshcore-companion /etc/meshcore-companion /etc/meshcore-companion/companion.env /var/lib/meshcore-companion
           test "$(stat -c %a /opt/meshcore-companion)" = 755
-          test "$(sudo stat -c '%U %a' /etc/meshcore-companion/companion.env)" = "root 640"
+          test "$(sudo stat -c '%U %a' /etc/meshcore-companion/companion.env)" = "meshcore 600"
           test "$(sudo stat -c '%U %a' /var/lib/meshcore-companion)" = "meshcore 700"
       - name: An app can connect over the LAN address
         run: |
@@ -162,9 +168,10 @@ jobs:
         run: |
           before=$(sudo sha256sum /var/lib/meshcore-companion/identity.key)
           cd "meshcore-companion-$VERSION-linux-x64"
-          sudo ./install.sh --non-interactive
+          sudo ./install.sh
           node ../scripts/smoke-test.mjs 127.0.0.1 5000 30
           test "$before" = "$(sudo sha256sum /var/lib/meshcore-companion/identity.key)"
+          curl -fsS http://localhost:5050/api/status | grep -q '"state":"running"'
       - name: Service log
         if: always()
         run: sudo journalctl -u meshcore-companion --no-pager -o cat | tail -n 40
@@ -173,6 +180,7 @@ jobs:
           sudo /opt/meshcore-companion/uninstall.sh --purge
           if systemctl cat meshcore-companion >/dev/null 2>&1; then echo "The service is still installed"; exit 1; fi
           test ! -e /opt/meshcore-companion && test ! -e /var/lib/meshcore-companion
+          test ! -e /usr/share/applications/meshcore-companion.desktop
       - name: The arm64 binary runs
         run: |
           docker run --privileged --rm tonistiigi/binfmt --install arm64
@@ -197,13 +205,20 @@ jobs:
         run: |
           tar -xzf "dist/meshcore-companion-$VERSION-darwin-arm64.tar.gz"
           cd "meshcore-companion-$VERSION-darwin-arm64"
-          sudo MQTT_URL=mqtt://127.0.0.1:1 BRIDGE_SECRET=ci ./install.sh --non-interactive --user "$USER"
+          test -x Install.command
+          sudo ./install.sh --user "$USER" --no-open
           base="/Library/Application Support/MeshCoreCompanion"
           test "$(stat -f %Lp "$base/bin")" = 755
           test "$(stat -f '%Su %Lp' "$base/companion.env")" = "$USER 600"
           test "$(stat -f '%Su %Lp' "$base/state")" = "$USER 700"
           sudo launchctl print system/io.github.nasticmc.meshcore-companion | grep 'state = running'
           test "$("/Library/Application Support/MeshCoreCompanion/bin/meshcore-companion" --version)" = "$VERSION"
+          test -f "/Applications/MeshCore Companion.webloc"
+      - name: Finish the setup in the settings page
+        run: |
+          node scripts/setup-via-page.mjs 5050 MQTT_URL=mqtt://127.0.0.1:1 BRIDGE_SECRET=ci
+          grep -q '^MQTT_URL=mqtt://127.0.0.1:1$' "/Library/Application Support/MeshCoreCompanion/companion.env"
+          test "$(stat -f '%Su %Lp' "/Library/Application Support/MeshCoreCompanion/companion.env")" = "$USER 600"
       - name: An app can connect over the LAN address
         run: |
           lan=$(ipconfig getifaddr en0 || echo 127.0.0.1)
@@ -213,8 +228,9 @@ jobs:
           state="/Library/Application Support/MeshCoreCompanion/state"
           before=$(shasum -a 256 "$state/identity.key")
           cd "meshcore-companion-$VERSION-darwin-arm64"
-          sudo ./install.sh --non-interactive --user "$USER"
+          sudo ./install.sh --user "$USER" --no-open
           node ../scripts/smoke-test.mjs 127.0.0.1 5000 30
+          curl -fsS http://localhost:5050/api/status | grep -q '"state":"running"'
           test "$before" = "$(shasum -a 256 "$state/identity.key")"
       - name: Diagnostics
         if: failure()
@@ -235,6 +251,7 @@ jobs:
           sudo "/Library/Application Support/MeshCoreCompanion/bin/uninstall.sh" --purge
           if sudo launchctl print system/io.github.nasticmc.meshcore-companion >/dev/null 2>&1; then echo "The daemon is still loaded"; exit 1; fi
           test ! -e "/Library/Application Support/MeshCoreCompanion"
+          test ! -e "/Applications/MeshCore Companion.webloc"
       - name: The x64 binary runs (Rosetta)
         run: |
           if ! arch -x86_64 /usr/bin/true 2>/dev/null; then echo "Rosetta is not available on this runner; skipped"; exit 0; fi
@@ -257,8 +274,6 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           Expand-Archive "dist\meshcore-companion-$env:VERSION-win-x64.zip" -DestinationPath .
-          $env:MQTT_URL = 'mqtt://127.0.0.1:1'
-          $env:BRIDGE_SECRET = 'ci'
           & ".\meshcore-companion-$env:VERSION-win-x64\install.ps1" -NonInteractive
           $service = Get-Service MeshCoreCompanion
           if ($service.Status -ne 'Running') { throw "Service is $($service.Status)" }
@@ -267,6 +282,13 @@ jobs:
           if ($version -ne $env:VERSION) { throw "Version $version" }
           Get-NetFirewallRule -Name MeshCoreCompanion-TCP | Format-List DisplayName, Enabled, Profile, Direction, Action
           icacls "$env:ProgramData\MeshCoreCompanion"
+          if (-not (Test-Path "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\MeshCore Companion.url")) { throw 'No Start menu shortcut' }
+      - name: Finish the setup in the settings page
+        shell: powershell
+        run: |
+          node scripts/setup-via-page.mjs 5050 MQTT_URL=mqtt://127.0.0.1:1 BRIDGE_SECRET=ci
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (-not (Select-String -Quiet -Pattern '^MQTT_URL=mqtt://127.0.0.1:1$' "$env:ProgramData\MeshCoreCompanion\companion.env")) { throw 'The settings were not saved' }
       - name: An app can connect over the LAN address
         shell: powershell
         run: |
@@ -297,6 +319,7 @@ jobs:
           if (Get-Service MeshCoreCompanion -ErrorAction SilentlyContinue) { throw 'The service is still registered' }
           if (Test-Path "$env:ProgramData\MeshCoreCompanion") { throw 'The data folder is still there' }
           if (Get-NetFirewallRule -Name MeshCoreCompanion-TCP -ErrorAction SilentlyContinue) { throw 'The firewall rule is still there' }
+          if (Test-Path "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\MeshCore Companion.url") { throw 'The Start menu shortcut is still there' }
 
   # Creates the release; the publish jobs below add each system's downloads.
   release:

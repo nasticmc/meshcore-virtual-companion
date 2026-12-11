@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MeshCore Companion</title>
+<link rel="icon" href="/logo.png">
+<link rel="stylesheet" href="/style.css">
+<script defer src="/app.js"></script>
+</head>
+<body>
+<main class="shell">
+  <header class="top">
+    <div class="brand">
+      <img src="/logo.png" alt="" width="52" height="52">
+      <div>
+        <p class="eyebrow">EastMesh</p>
+        <h1>MeshCore Companion</h1>
+      </div>
+    </div>
+    <div class="pill" id="state-pill" data-state="loading" role="status"><span class="dot"></span><span id="state-text">Loading…</span></div>
+  </header>
+
+  <!-- Shown until the broker is configured -->
+  <section class="card welcome" id="welcome" hidden>
+    <h2>Welcome! Let's get your companion on the mesh.</h2>
+    <p class="lead">This computer will act as a MeshCore companion radio for the MeshCore app on your phone or computer, reaching the mesh through an MQTT bridge instead of a LoRa radio.</p>
+    <ol class="steps">
+      <li><strong>Enter your bridge details</strong> below: the broker address, its login, and the bridge secret. Your bridge operator can give you these.</li>
+      <li><strong>Test the connection</strong>, then <strong>save</strong>.</li>
+      <li><strong>Connect the MeshCore app</strong> to the address this page shows, like a WiFi companion.</li>
+    </ol>
+  </section>
+
+  <section class="card alert" id="error-card" hidden>
+    <h2>The companion could not start</h2>
+    <p id="error-text" class="mono-wrap"></p>
+    <p class="muted">Check the settings below. It tries again every 30 seconds, and straight away when you save.</p>
+  </section>
+
+  <!-- Shown while running -->
+  <section id="overview" hidden>
+    <div class="card connect">
+      <div class="card-head">
+        <div>
+          <p class="eyebrow">Connect your app</p>
+          <h2>Add this companion in the MeshCore app</h2>
+        </div>
+      </div>
+      <p class="muted">In the app, add a connection of type <strong>TCP / WiFi</strong> and enter one of these addresses:</p>
+      <ul class="addresses" id="addresses"></ul>
+      <p class="muted small" id="allow-note"></p>
+    </div>
+
+    <div class="tiles">
+      <div class="tile" id="tile-bridge">
+        <span class="tile-label">MQTT bridge</span>
+        <strong class="tile-value" id="bridge-state">—</strong>
+        <span class="tile-detail" id="bridge-detail"></span>
+      </div>
+      <div class="tile" id="tile-app">
+        <span class="tile-label">MeshCore app</span>
+        <strong class="tile-value" id="app-state">—</strong>
+        <span class="tile-detail" id="app-detail"></span>
+      </div>
+      <div class="tile" id="tile-node">
+        <span class="tile-label">This node</span>
+        <strong class="tile-value" id="node-name">—</strong>
+        <span class="tile-detail"><code id="node-key"></code> <button type="button" class="link" id="copy-key">Copy key</button></span>
+      </div>
+    </div>
+  </section>
+
+  <form class="card" id="settings" novalidate>
+    <div class="card-head">
+      <div>
+        <p class="eyebrow">Settings</p>
+        <h2>Bridge and connections</h2>
+      </div>
+    </div>
+    <p class="note" id="readonly-note" hidden></p>
+    <p class="note" id="override-note" hidden></p>
+
+    <fieldset>
+      <legend>MQTT bridge</legend>
+      <div class="grid">
+        <label class="wide">Broker address
+          <input name="MQTT_URL" type="url" placeholder="mqtt://broker.lan:1883" autocomplete="off" spellcheck="false" required>
+          <span class="hint">Starts with mqtt:// or mqtts:// (encrypted). ws:// and wss:// also work.</span>
+        </label>
+        <label>Username
+          <input name="MQTT_USERNAME" autocomplete="off" spellcheck="false">
+        </label>
+        <label>Password
+          <span class="secret">
+            <input name="MQTT_PASSWORD" type="password" autocomplete="new-password">
+            <button type="button" class="link clear-secret" data-key="MQTT_PASSWORD" hidden>Remove</button>
+          </span>
+          <span class="hint secret-hint" data-key="MQTT_PASSWORD"></span>
+        </label>
+        <label class="wide">Bridge secret
+          <span class="secret">
+            <input name="BRIDGE_SECRET" type="password" autocomplete="off">
+            <button type="button" class="link clear-secret" data-key="BRIDGE_SECRET" hidden>Remove</button>
+          </span>
+          <span class="hint secret-hint" data-key="BRIDGE_SECRET"></span>
+          <span class="hint">The secret configured on the bridge gateway, at most 15 characters. Leave it empty if the bridge has none.</span>
+        </label>
+      </div>
+      <div class="row">
+        <button type="button" class="secondary" id="test-broker">Test connection</button>
+        <span class="result" id="test-result" role="status"></span>
+      </div>
+    </fieldset>
+
+    <fieldset>
+      <legend>Sending</legend>
+      <label class="switch">
+        <input type="checkbox" name="ENABLE_SEND">
+        <span class="track"><span class="thumb"></span></span>
+        <span>Allow transmitting through the bridge</span>
+      </label>
+      <p class="hint">Only turn this on with the bridge operator's permission: what you send may be transmitted over LoRa. When it is off, the app can read messages but not send.</p>
+    </fieldset>
+
+    <fieldset>
+      <legend>App connections</legend>
+      <p class="hint">The app connection has no password, like a WiFi companion: anyone who can connect controls the node.</p>
+      <div class="choices" role="radiogroup" aria-label="Who can connect">
+        <label class="choice"><input type="radio" name="allow" value="private"><span><strong>Devices on my local network</strong><em>Recommended. Private addresses only (192.168.x.x, 10.x.x.x, 172.16–31.x.x).</em></span></label>
+        <label class="choice"><input type="radio" name="allow" value="loopback"><span><strong>Only this computer</strong><em>For the MeshCore app or meshcore-cli running here.</em></span></label>
+        <label class="choice"><input type="radio" name="allow" value="custom"><span><strong>Specific addresses</strong><em>A comma-separated list of addresses and subnets, e.g. private, 100.64.0.0/10 for Tailscale.</em></span></label>
+        <label class="choice"><input type="radio" name="allow" value="any"><span><strong>Anyone who can reach this computer</strong><em>Not recommended. Never forward the port from the internet.</em></span></label>
+      </div>
+      <label class="wide" id="custom-allow" hidden>Allowed addresses
+        <input name="TCP_ALLOW_CUSTOM" placeholder="private, 100.64.0.0/10" spellcheck="false">
+      </label>
+      <div class="grid">
+        <label>Port
+          <input name="TCP_PORT" inputmode="numeric" pattern="[0-9]*" placeholder="5000">
+          <span class="hint">5000 is the usual port for WiFi companions.</span>
+        </label>
+      </div>
+    </fieldset>
+
+    <details class="advanced">
+      <summary>Advanced</summary>
+      <div class="grid">
+        <label>Listen address
+          <input name="TCP_HOST" placeholder="0.0.0.0" spellcheck="false">
+          <span class="hint">0.0.0.0 listens on every network interface. 127.0.0.1 is this computer only.</span>
+        </label>
+        <label>Minimum gap between packets (ms)
+          <input name="TX_INTERVAL_MS" inputmode="numeric" placeholder="100">
+        </label>
+      </div>
+      <label class="switch">
+        <input type="checkbox" name="ALLOW_KEY_EXPORT">
+        <span class="track"><span class="thumb"></span></span>
+        <span>Allow the app to export the node's private key</span>
+      </label>
+    </details>
+
+    <div class="actions">
+      <span class="result" id="save-result" role="status"></span>
+      <button type="submit" class="primary" id="save">Save and restart</button>
+    </div>
+  </form>
+
+  <details class="card log" id="log-card">
+    <summary>Activity log</summary>
+    <pre id="log" tabindex="0"></pre>
+  </details>
+
+  <footer>
+    <span id="version"></span>
+    <span id="config-path"></span>
+  </footer>
+</main>
+</body>
+</html>

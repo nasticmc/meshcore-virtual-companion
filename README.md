@@ -19,36 +19,52 @@ Download the archive for your system from the [latest release](https://github.co
 | System | Archive | Install |
 | --- | --- | --- |
 | Windows 10/11 (x64) | `meshcore-companion-<version>-win-x64.zip` | Extract, double-click `install.cmd` |
-| macOS, Apple silicon / Intel | `...-darwin-arm64.tar.gz` / `...-darwin-x64.tar.gz` | Extract, `sudo ./install.sh` |
+| macOS, Apple silicon / Intel | `...-darwin-arm64.tar.gz` / `...-darwin-x64.tar.gz` | Extract, double-click `Install.command` (or `sudo ./install.sh`) |
 | Linux x64 / arm64 (systemd) | `...-linux-x64.tar.gz` / `...-linux-arm64.tar.gz` | Extract, `sudo ./install.sh` |
 | Anything with Node.js 20+ | `meshcore-companion-<version>.cjs` | `node meshcore-companion-<version>.cjs --config companion.env` |
 
 ```sh
-tar -xzf meshcore-companion-1.0.12-linux-x64.tar.gz
-cd meshcore-companion-1.0.12-linux-x64
+tar -xzf meshcore-companion-1.1.12-linux-x64.tar.gz
+cd meshcore-companion-1.1.12-linux-x64
 sudo ./install.sh
 ```
 
-The installer asks for the broker URL, broker credentials, bridge secret and whether to allow transmitting, then:
+The installer:
 
 - installs the program and a configuration file readable only by the service account,
 - registers the service: a systemd unit on Linux (running as a `meshcore` system user it creates), a launchd daemon on macOS (running as the user who ran `sudo`, or `--user NAME`), a Windows service (`MeshCoreCompanion`, through the bundled [WinSW](https://github.com/winsw/winsw) wrapper),
 - sets it to listen on every interface, accepting apps only from private LAN addresses (see [LAN access](#lan-access)),
 - opens the port to private networks in the host firewall if one is active (ufw or firewalld on Linux, the application firewall on macOS, Windows Defender Firewall for Private and Domain networks); pass `--no-firewall` / `-NoFirewall` to skip this,
-- starts the service and shows its log, including the addresses apps can connect to.
+- starts the service and opens the [settings page](#settings-page) in your browser (on Windows and macOS; on Linux it prints the address), where you enter the broker URL, broker login and bridge secret,
+- adds a "MeshCore Companion" shortcut to the settings page: in the Start menu, in Applications on macOS, in the desktop menu on Linux.
 
-Run the installer of a newer release to upgrade: it replaces the program and keeps the configuration and state. `--non-interactive` (`-NonInteractive` on Windows) takes the answers from the `MQTT_URL`, `BRIDGE_SECRET`, `MQTT_USERNAME`, `MQTT_PASSWORD`, `ENABLE_SEND`, `TCP_PORT` and `TCP_ALLOW` environment variables instead.
+Run the installer of a newer release to upgrade: it replaces the program and keeps the configuration and state. To answer the setup questions in the terminal instead of the settings page, for example on a computer without a screen, pass `--ask` (`-Ask` on Windows). A new configuration also takes `MQTT_URL`, `BRIDGE_SECRET`, `MQTT_USERNAME`, `MQTT_PASSWORD`, `ENABLE_SEND`, `TCP_PORT` and `TCP_ALLOW` from the environment, for scripted installs.
 
 | | Linux | macOS | Windows |
 | --- | --- | --- | --- |
 | Program | `/opt/meshcore-companion/` | `/Library/Application Support/MeshCoreCompanion/bin/` | `C:\Program Files\MeshCoreCompanion\` |
 | Configuration | `/etc/meshcore-companion/companion.env` | `/Library/Application Support/MeshCoreCompanion/companion.env` | `C:\ProgramData\MeshCoreCompanion\companion.env` |
 | State | `/var/lib/meshcore-companion/` | `/Library/Application Support/MeshCoreCompanion/state/` | `C:\ProgramData\MeshCoreCompanion\state\` |
+| Settings page | http://localhost:5050 | http://localhost:5050 | http://localhost:5050 |
 | Log | `journalctl -u meshcore-companion -f` | `/Library/Logs/MeshCoreCompanion/companion.log` | `C:\ProgramData\MeshCoreCompanion\logs\companion.log` |
 | Restart | `sudo systemctl restart meshcore-companion` | `sudo launchctl kickstart -k system/io.github.nasticmc.meshcore-companion` | `Restart-Service MeshCoreCompanion` |
 | Remove | `sudo /opt/meshcore-companion/uninstall.sh` | `sudo ".../MeshCoreCompanion/bin/uninstall.sh"` | `uninstall.cmd` in the program folder |
 
-Uninstalling keeps the configuration and state unless you add `--purge` (`-Purge` on Windows). On Windows, `C:\ProgramData\MeshCoreCompanion` is readable only by SYSTEM and Administrators, so edit the configuration as administrator.
+Uninstalling keeps the configuration and state unless you add `--purge` (`-Purge` on Windows). On Windows, `C:\ProgramData\MeshCoreCompanion` is readable only by SYSTEM and Administrators, so edit the configuration file as administrator, or use the settings page.
+
+### Settings page
+
+While the companion runs, http://localhost:5050 shows its state and settings:
+
+- when it is not set up yet, a short welcome and the form for the MQTT bridge (broker URL, username, password, bridge secret), with a **Test connection** button that connects and subscribes to the bridge topic the way the companion does,
+- the addresses to enter in the MeshCore app, with copy buttons,
+- whether the bridge is connected (and the last error if not), how many packets arrived and how many were rejected (a wrong bridge secret shows up there), whether an app is connected and from where, and the node's name and public key,
+- the other settings: sending through the bridge, who may connect and the port, and under Advanced the listen address, packet gap and key export,
+- the recent log.
+
+**Save and restart** checks the settings, writes them to the configuration file (keeping its comments and other lines) and restarts the companion in place. Passwords and the bridge secret are never sent back to the browser: the page only shows whether one is saved, and leaving the field empty keeps it.
+
+The page listens on 127.0.0.1 only. It has no login, so anyone who can use this computer can change the settings, as they could by editing the file as an administrator. To protect it, set `UI_PASSWORD` in the configuration (the browser then asks for it; any user name). To open it from another computer, use an SSH tunnel (`ssh -L 5050:localhost:5050 user@companion-host`, then open http://localhost:5050), or set `UI_HOST` to a LAN address together with `UI_PASSWORD`; the password travels unencrypted over plain HTTP, so only do that on a trusted network. It only answers requests addressed to localhost and refuses changes from other websites. `UI_PORT=off` turns it off.
 
 ### Connect an app
 
@@ -73,7 +89,7 @@ npm ci
 MQTT_URL=mqtt://broker.lan:1883 BRIDGE_SECRET='...' ENABLE_SEND=1 TCP_HOST=0.0.0.0 npm run companion
 ```
 
-Or put the settings in a file (see [`packaging/companion.env.example`](packaging/companion.env.example)) and run `npm run companion -- --config companion.env`. On start it logs its public key prefix, name and listening addresses:
+Or put the settings in a file (see [`packaging/companion.env.example`](packaging/companion.env.example)) and run `npm run companion -- --config companion.env`; the [settings page](#settings-page) can then edit it at http://localhost:5050. Without `--config`, the page shows the state but cannot save. On start it logs its public key prefix, name and listening addresses:
 
 ```
 Bridge connected
@@ -103,6 +119,9 @@ Settings are environment variables. With `--config FILE` they are also read from
 | `TX_INTERVAL_MS` | `100` | Minimum gap between packets published to the bridge |
 | `ALLOW_KEY_EXPORT` | `0` | `1` allows the app's "export private key" command |
 | `CHANNEL_KEY`, `CHANNEL_NAME` | | First run only: one extra channel (16- or 32-byte hex key) after Public. If the web preview has saved channels in `STATE_DIR`, those are imported instead |
+| `UI_PORT` | `5050` | Port of the [settings page](#settings-page); `off` disables it. With the page on, the program keeps running while the companion is not set up or cannot start, and retries every 30 seconds |
+| `UI_HOST` | `127.0.0.1` | Address of the settings page. Any other address requires `UI_PASSWORD` |
+| `UI_PASSWORD` | | Password for the settings page |
 
 ### State
 
@@ -124,6 +143,8 @@ The companion does what the firmware's `examples/companion_radio/MyMesh.cpp` and
 | `src/cli.js`, `src/bin.js` | Command line: `--config`, `--version`, log file, signals |
 | `src/companion-main.js` | Startup: configuration, state directory, MQTT bridge and TCP server |
 | `src/config-file.js`, `src/lan.js` | Configuration file parser; `TCP_ALLOW` address filter and LAN address listing |
+| `src/service.js`, `src/settings.js` | Keeps the companion running, restarts it with saved settings; editable settings and configuration file updates |
+| `src/ui/` | The settings page: `server.js` (HTTP server and its checks) and `assets/` (page, script, style, logo) |
 | `src/companion/tcp.js` | TCP framing (`<` + uint16 LE length for app to radio, `>` for radio to app), one app at a time |
 | `src/companion/companion.js` | The companion: command handling, packet handling, contacts, channels, message queue |
 | `src/companion/codec.js` | Packet encoding, encryption and MAC, transport codes, advert data, airtime estimates |
@@ -160,7 +181,9 @@ It reports firmware version code 14 and supports:
 ## Troubleshooting
 
 - **The app can't connect**: use one of the addresses in the `Connect apps to` log line, check that `TCP_HOST` is not `127.0.0.1`, and that the host firewall allows the port. A `Refused connection from ...: not in TCP_ALLOW` log line means the app's address must be added to `TCP_ALLOW` (for example a VPN or Tailscale address). On Windows, make sure the network is set to Private.
-- **The service does not start**: look at the log (see [Install](#install)). `Startup failed: Set MQTT_URL and BRIDGE_SECRET` means the configuration file is incomplete.
+- **The companion does not start**: open the settings page; it shows the error. The log (see [Install](#install)) has the details.
+- **The settings page does not open**: check that the service is running, and that nothing else uses port 5050 (the log says `Settings page unavailable`). Change `UI_PORT` in the configuration file if needed.
+- **The port changed in the settings page and Linux apps cannot connect**: the installer opened the original port in ufw or firewalld. Run the installer again, or open the new port yourself. (Windows and macOS allow the program rather than a port.)
 - **Sending fails with "disabled"**: start with `ENABLE_SEND=1`.
 - **Sending fails with a bad-state error**: the bridge is disconnected. The log shows `Bridge reconnecting` or `Bridge error`; check `MQTT_URL` and the credentials.
 - **Nothing is received**: check that `BRIDGE_SECRET` matches the gateway. With a wrong secret every packet fails the envelope checksum and is dropped. The app's RX log shows every packet that decoded.

@@ -11,18 +11,42 @@ import { CompanionTcpServer } from './companion/tcp.js';
 import { isOwnerOnly } from './fs-safety.js';
 import { isWildcardHost, parseAllowList, reachableAddresses } from './lan.js';
 
-export async function startCompanion(env = process.env, log = console.log) {
+const BROKER_PROTOCOLS = ['mqtt:', 'mqtts:', 'ws:', 'wss:'];
+
+// Checks the settings startCompanion uses and returns them parsed. Throws an
+// Error naming the setting at fault. Also used by the settings page before saving.
+export function validateSettings(env) {
   const {
-    MQTT_URL, BRIDGE_SECRET, MQTT_USERNAME, MQTT_PASSWORD, STATE_DIR = './state', TCP_HOST = '127.0.0.1', TCP_PORT = '5000',
-    ENABLE_SEND = '0', CHANNEL_KEY, CHANNEL_NAME, ALLOW_KEY_EXPORT = '0', TX_INTERVAL_MS = '100', TCP_ALLOW = 'private',
+    MQTT_URL, BRIDGE_SECRET, STATE_DIR = './state', TCP_HOST = '127.0.0.1', TCP_PORT = '5000',
+    CHANNEL_KEY, TX_INTERVAL_MS = '100', TCP_ALLOW = 'private',
   } = env;
   if (!MQTT_URL || BRIDGE_SECRET === undefined) throw new Error('Set MQTT_URL and BRIDGE_SECRET before starting.');
+  let url;
+  try { url = new URL(MQTT_URL); } catch { throw new Error('MQTT_URL is not a valid URL, e.g. mqtt://broker.lan:1883'); }
+  if (!BROKER_PROTOCOLS.includes(url.protocol)) throw new Error('MQTT_URL must start with mqtt://, mqtts://, ws:// or wss://');
+  const secret = Buffer.from(BRIDGE_SECRET, 'utf8');
+  if (secret.length > 15 || secret.includes(0)) throw new Error('BRIDGE_SECRET must be at most 15 bytes (UTF-8)');
+  if (!/^\d+$/.test(String(TCP_PORT)) || Number(TCP_PORT) > 65535) throw new Error('Invalid TCP_PORT');
   const port = Number(TCP_PORT);
-  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid TCP_PORT');
   const txInterval = Number(TX_INTERVAL_MS);
   if (!Number.isFinite(txInterval) || txInterval < 0) throw new Error('Invalid TX_INTERVAL_MS');
   const allow = parseAllowList(TCP_ALLOW);
   if (CHANNEL_KEY && !/^(?:[0-9a-f]{32}|[0-9a-f]{64})$/i.test(CHANNEL_KEY)) throw new Error('CHANNEL_KEY must be 16 or 32 bytes in hex');
+  if (!TCP_HOST || /\s/.test(TCP_HOST)) throw new Error('Invalid TCP_HOST');
+  return { port, txInterval, allow, stateDir: STATE_DIR, host: TCP_HOST };
+}
+
+// The broker URL without any credentials in it, for display.
+export function displayUrl(value) {
+  try { const url = new URL(value); url.username = ''; url.password = ''; return url.toString().replace(/\/$/, ''); } catch { return ''; }
+}
+
+export async function startCompanion(env = process.env, log = console.log) {
+  const {
+    MQTT_URL, BRIDGE_SECRET, MQTT_USERNAME, MQTT_PASSWORD, TCP_HOST = '127.0.0.1',
+    ENABLE_SEND = '0', CHANNEL_KEY, CHANNEL_NAME, ALLOW_KEY_EXPORT = '0', TCP_ALLOW = 'private',
+  } = env;
+  const { port, txInterval, allow, stateDir: STATE_DIR } = validateSettings(env);
 
   mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
   const st = lstatSync(STATE_DIR);
@@ -35,6 +59,7 @@ export async function startCompanion(env = process.env, log = console.log) {
 
   const receiver = new BridgeReceiver(MQTT_URL, BRIDGE_SECRET, { username: MQTT_USERNAME, password: MQTT_PASSWORD });
   let status = 'disconnected';
+  const counts = { packets: 0, invalid: 0 };
   const companion = new VirtualCompanion({
     identity,
     stateFile: createStateFile(join(STATE_DIR, 'companion.json')),
@@ -48,17 +73,19 @@ export async function startCompanion(env = process.env, log = console.log) {
   companion.on('log', message => log(message));
   // While the broker is unreachable the client cycles through these states every
   // second: log the change away from "connected" and repeated errors only once.
-  let reported = null, lastFailure = '', lastFailureAt = 0;
+  let reported = null, lastFailure = '', lastFailureAt = 0, failure = '';
   receiver.on('status', next => {
     if (next === 'connected' ? reported !== 'connected' : (reported === 'connected' || reported === null)) { log(`Bridge ${next}`); reported = next; }
-    if (next === 'connected') lastFailure = '';
+    if (next === 'connected') { lastFailure = ''; failure = ''; }
     status = next;
   });
   receiver.on('failure', error => {
     const message = error?.message || String(error);
+    failure = message;
     if (message !== lastFailure || Date.now() - lastFailureAt > 10 * 60_000) { log(`Bridge error: ${message}`); lastFailure = message; lastFailureAt = Date.now(); }
   });
-  receiver.on('packet', bytes => companion.receive(bytes));
+  receiver.on('packet', bytes => { counts.packets++; companion.receive(bytes); });
+  receiver.on('invalid', () => { counts.invalid++; });
 
   const tcp = new CompanionTcpServer(companion, { host: TCP_HOST, port, allow, log });
   await tcp.listen();
@@ -73,6 +100,18 @@ export async function startCompanion(env = process.env, log = console.log) {
   log(ENABLE_SEND === '1' ? 'Transmitting through the bridge is enabled.' : 'Read-only: set ENABLE_SEND=1 to allow transmitting through the bridge.');
   return {
     companion, tcp, receiver,
+    status() {
+      const active = tcp.active;
+      return {
+        node: { name: companion.prefs.name, publicKey: identity.publicKey.toString('hex') },
+        listen: { host: address.address, port: address.port },
+        connect: reachableAddresses(TCP_HOST).map(ip => `${ip.includes(':') ? `[${ip}]` : ip}:${address.port}`),
+        allow: allow ? TCP_ALLOW : 'any',
+        sendEnabled: ENABLE_SEND === '1',
+        bridge: { state: status, error: status === 'connected' ? '' : failure, url: displayUrl(MQTT_URL), ...counts },
+        app: active && !active.destroyed ? { connected: true, address: active.remoteAddress?.replace(/^::ffff:/, '') } : { connected: false },
+      };
+    },
     async close() { await tcp.close(); await receiver.close(); companion.close(); },
   };
 }

@@ -7,11 +7,17 @@ through an MQTT bridge instead of a LoRa radio.
 
 Install as a service that starts at boot (systemd on Linux, launchd on macOS):
 
-    sudo ./install.sh
+    sudo ./install.sh          (on macOS you can also double-click Install.command)
 
-It asks for the MQTT broker URL, credentials and bridge secret, then starts the
-service and prints the addresses apps can connect to. Run it again from a newer
-release to upgrade; the settings and the node's identity are kept.
+It starts the service and then you finish the setup in the settings page,
+http://localhost:5050 (macOS opens it for you), entering the MQTT broker URL,
+login and bridge secret. "MeshCore Companion" in Applications (macOS) or the
+desktop menu (Linux) opens it later. On a computer without a screen, use
+sudo ./install.sh --ask to answer in the terminal, or reach the page through
+an SSH tunnel: ssh -L 5050:localhost:5050 user@this-computer
+
+Run it again from a newer release to upgrade; the settings and the node's
+identity are kept.
 
 Remove it with:
 
@@ -38,8 +44,9 @@ The TCP port has no password or encryption, like WiFi companion firmware: anyone
 who can reach it controls the node. By default only private LAN addresses may
 connect (TCP_ALLOW=private). Never forward the port from the internet.
 
-macOS: if the system says the program cannot be opened because the developer
-cannot be verified, install.sh removes that quarantine flag from the installed
-copy. To run it in place, use: xattr -d com.apple.quarantine meshcore-companion
+macOS: if double-clicking Install.command says it cannot be opened, right-click
+it and choose Open. install.sh removes the download quarantine flag from the
+installed program. To run it in place, use:
+xattr -d com.apple.quarantine meshcore-companion
 
 More: https://github.com/nasticmc/meshcore-virtual-companion
