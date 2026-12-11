@@ -8,7 +8,8 @@ import { createApp } from '../src/app.js';
 import { encodeFrame } from '../src/bridge.js';
 
 const raw = Buffer.from('1500bedfd4325bd6e4b56de6e9dc4a9634c6b3d7026c0bdf9ac27cd83cc7396849eea7bfc2', 'hex');
-test('listener binds to explicitly configured LAN interface', async () => {
+// 127.0.0.2 is a loopback address on Linux and Windows only, not on macOS.
+test('listener binds to explicitly configured LAN interface', { skip: process.platform === 'darwin' && 'no 127.0.0.2 on macOS' }, async () => {
   const broker = await Aedes.createBroker();
   const brokerServer = net.createServer(broker.handle);
   await new Promise(r => brokerServer.listen(0, '127.0.0.1', r));
