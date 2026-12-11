@@ -19,9 +19,11 @@ Download the archive for your system from the [latest release](https://github.co
 | System | Archive | Install |
 | --- | --- | --- |
 | Windows 10/11 (x64) | `meshcore-companion-<version>-win-x64.zip` | Extract, double-click `install.cmd` |
-| macOS, Apple silicon / Intel | `...-darwin-arm64.tar.gz` / `...-darwin-x64.tar.gz` | Extract, double-click `Install.command` (or `sudo ./install.sh`) |
+| macOS, Apple silicon / Intel | not in releases for now: build it on a Mac (see below) | Extract, double-click `Install.command` (or `sudo ./install.sh`) |
 | Linux x64 / arm64 (systemd) | `...-linux-x64.tar.gz` / `...-linux-arm64.tar.gz` | Extract, `sudo ./install.sh` |
 | Anything with Node.js 20+ | `meshcore-companion-<version>.cjs` | `node meshcore-companion-<version>.cjs --config companion.env` |
+
+Releases have no macOS archives for now. On a Mac with Node.js 24, `npm ci && npm run build` makes `dist/meshcore-companion-<version>-darwin-<arch>.tar.gz`, which installs the same way.
 
 ```sh
 tar -xzf meshcore-companion-1.1.12-linux-x64.tar.gz
@@ -192,7 +194,7 @@ It reports firmware version code 14 and supports:
 
 ## Releases
 
-Every push to `main` runs `.github/workflows/build.yml`. Linux, macOS and Windows each have their own chain: build, then on a runner of that system, an install of the built release as a service, a connection over the runner's LAN address, an upgrade that must keep the identity, and an uninstall. Once the unit tests pass the workflow creates a GitHub release tagged `v<major>.<minor>.<run number>` (major and minor from `package.json`), and each system's downloads are added to it as soon as its own chain passes, with a `SHA256SUMS-<system>.txt` file. A system whose runners are unavailable or whose build fails does not hold up the others; its downloads are simply missing from that release. Pull requests run the same checks without releasing.
+Every push to `main` runs `.github/workflows/build.yml`. Linux and Windows each have their own chain: build, then on a runner of that system, an install of the built release as a service, the setup finished through the settings page, a connection over the runner's LAN address, an upgrade that must keep the identity, and an uninstall. Once the unit tests pass the workflow creates a GitHub release tagged `v<major>.<minor>.<run number>` (major and minor from `package.json`), and each system's downloads are added to it as soon as its own chain passes, with a `SHA256SUMS-<system>.txt` file. One system's failure does not hold up the other; its downloads are simply missing from that release. Pull requests run the same checks without releasing. macOS builds are switched off in the workflow for now because GitHub's macOS runners were too often unavailable; the workflow file says how to switch them back on.
 
 `npm run build` makes the archives for the current system in `dist/`; `node scripts/build.mjs --targets linux-x64,linux-arm64,win-x64` cross-builds others (macOS archives must be built on macOS, which signs them ad hoc). The build bundles `src/bin.js` with esbuild and injects it into the official Node.js binary for each target as a [single executable application](https://nodejs.org/api/single-executable-applications.html), downloading those binaries from nodejs.org and checking them against the release's `SHA256SUMS.txt`. The binaries are not signed with a developer certificate, so Windows SmartScreen may warn on first run and macOS needs the quarantine flag removed (the installer does this).
 

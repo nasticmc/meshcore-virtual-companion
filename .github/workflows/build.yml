@@ -1,11 +1,15 @@
 # Tests, builds the standalone binaries, installs each one as a service on a real
-# Linux, macOS and Windows runner, and, for every push to main, publishes them as
-# a GitHub release.
+# Linux and Windows runner, and, for every push to main, publishes them as a
+# GitHub release.
 #
 # Each system has its own chain: build -> install test -> publish. The release is
-# created once the Linux unit tests pass, and each chain adds its downloads to it
-# when it succeeds, so a system whose runners are busy or whose build fails does
-# not hold up the others. Its downloads are then missing from that release.
+# created once the unit tests pass, and each chain adds its downloads to it when
+# it succeeds, so one system's failure does not hold up the other.
+#
+# macOS builds are switched off for now (GitHub's macOS runners were too often
+# unavailable). The installer and scripts/build.mjs still support macOS: build
+# on a Mac with `npm run build`. To switch them back on, add build, install and
+# publish jobs for the darwin-arm64,darwin-x64 targets on macos-latest.
 #
 # Release versions are <major>.<minor> from package.json plus the workflow run
 # number, e.g. v1.0.57. Bump major or minor in package.json to start a new series.
@@ -64,17 +68,6 @@ jobs:
       - run: npm ci
       - run: npm test
 
-  test-macos:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-      - run: npm ci
-      - run: npm test
-
   build-linux:
     needs: version
     runs-on: ubuntu-latest
@@ -110,23 +103,6 @@ jobs:
           name: build-windows
           if-no-files-found: error
           path: dist/*.zip
-
-  build-macos:
-    needs: version
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-      - run: npm ci
-      - run: node scripts/build.mjs --targets darwin-arm64,darwin-x64 --version ${{ needs.version.outputs.version }}
-      - uses: actions/upload-artifact@v5
-        with:
-          name: build-macos
-          if-no-files-found: error
-          path: dist/*.tar.gz
 
   # Installs the release as a service, checks that it starts and answers an app on
   # the TCP port, upgrades it in place (the identity must survive), and removes it.
@@ -189,74 +165,6 @@ jobs:
           test "$out" = "$VERSION"
       - name: The portable bundle runs
         run: test "$(node "dist/meshcore-companion-$VERSION.cjs" --version)" = "$VERSION"
-
-  install-macos:
-    needs: [version, build-macos]
-    runs-on: macos-latest
-    env:
-      VERSION: ${{ needs.version.outputs.version }}
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v6
-        with:
-          name: build-macos
-          path: dist
-      - name: Install as a launchd daemon
-        run: |
-          tar -xzf "dist/meshcore-companion-$VERSION-darwin-arm64.tar.gz"
-          cd "meshcore-companion-$VERSION-darwin-arm64"
-          test -x Install.command
-          sudo ./install.sh --user "$USER" --no-open
-          base="/Library/Application Support/MeshCoreCompanion"
-          test "$(stat -f %Lp "$base/bin")" = 755
-          test "$(stat -f '%Su %Lp' "$base/companion.env")" = "$USER 600"
-          test "$(stat -f '%Su %Lp' "$base/state")" = "$USER 700"
-          sudo launchctl print system/io.github.nasticmc.meshcore-companion | grep 'state = running'
-          test "$("/Library/Application Support/MeshCoreCompanion/bin/meshcore-companion" --version)" = "$VERSION"
-          test -f "/Applications/MeshCore Companion.webloc"
-      - name: Finish the setup in the settings page
-        run: |
-          node scripts/setup-via-page.mjs 5050 MQTT_URL=mqtt://127.0.0.1:1 BRIDGE_SECRET=ci
-          grep -q '^MQTT_URL=mqtt://127.0.0.1:1$' "/Library/Application Support/MeshCoreCompanion/companion.env"
-          test "$(stat -f '%Su %Lp' "/Library/Application Support/MeshCoreCompanion/companion.env")" = "$USER 600"
-      - name: An app can connect over the LAN address
-        run: |
-          lan=$(ipconfig getifaddr en0 || echo 127.0.0.1)
-          node scripts/smoke-test.mjs "$lan" 5000 30
-      - name: Upgrade keeps the identity
-        run: |
-          state="/Library/Application Support/MeshCoreCompanion/state"
-          before=$(shasum -a 256 "$state/identity.key")
-          cd "meshcore-companion-$VERSION-darwin-arm64"
-          sudo ./install.sh --user "$USER" --no-open
-          node ../scripts/smoke-test.mjs 127.0.0.1 5000 30
-          curl -fsS http://localhost:5050/api/status | grep -q '"state":"running"'
-          test "$before" = "$(shasum -a 256 "$state/identity.key")"
-      - name: Diagnostics
-        if: failure()
-        run: |
-          base="/Library/Application Support/MeshCoreCompanion"
-          sudo launchctl print system/io.github.nasticmc.meshcore-companion || true
-          ls -la@ "$base" "$base/bin" /Library/Logs/MeshCoreCompanion || true
-          codesign -dvv "$base/bin/meshcore-companion" || true
-          sudo log show --last 5m --style compact --predicate 'eventMessage CONTAINS[c] "meshcore"' | tail -n 60 || true
-          sudo -u "$USER" "$base/bin/meshcore-companion" --config "$base/companion.env" & pid=$!; sleep 5; kill $pid || true
-      - name: Service log
-        if: always()
-        run: |
-          tail -n 40 /Library/Logs/MeshCoreCompanion/companion.log || true
-          tail -n 20 /Library/Logs/MeshCoreCompanion/stderr.log || true
-      - name: Uninstall
-        run: |
-          sudo "/Library/Application Support/MeshCoreCompanion/bin/uninstall.sh" --purge
-          if sudo launchctl print system/io.github.nasticmc.meshcore-companion >/dev/null 2>&1; then echo "The daemon is still loaded"; exit 1; fi
-          test ! -e "/Library/Application Support/MeshCoreCompanion"
-          test ! -e "/Applications/MeshCore Companion.webloc"
-      - name: The x64 binary runs (Rosetta)
-        run: |
-          if ! arch -x86_64 /usr/bin/true 2>/dev/null; then echo "Rosetta is not available on this runner; skipped"; exit 0; fi
-          tar -xzf "dist/meshcore-companion-$VERSION-darwin-x64.tar.gz"
-          test "$(arch -x86_64 "meshcore-companion-$VERSION-darwin-x64/meshcore-companion" --version)" = "$VERSION"
 
   install-windows:
     needs: [version, build-windows]
@@ -340,8 +248,6 @@ jobs:
           | System | Download | Install |
           | --- | --- | --- |
           | Windows 10/11 (x64) | \`meshcore-companion-$VERSION-win-x64.zip\` | Extract, double-click \`install.cmd\` |
-          | macOS (Apple silicon) | \`meshcore-companion-$VERSION-darwin-arm64.tar.gz\` | Extract, \`sudo ./install.sh\` |
-          | macOS (Intel) | \`meshcore-companion-$VERSION-darwin-x64.tar.gz\` | Extract, \`sudo ./install.sh\` |
           | Linux (x64) | \`meshcore-companion-$VERSION-linux-x64.tar.gz\` | Extract, \`sudo ./install.sh\` |
           | Linux (arm64, e.g. Raspberry Pi OS 64-bit) | \`meshcore-companion-$VERSION-linux-arm64.tar.gz\` | Extract, \`sudo ./install.sh\` |
           | Anything with Node.js 20+ | \`meshcore-companion-$VERSION.cjs\` | \`node meshcore-companion-$VERSION.cjs --config companion.env\` |
@@ -388,23 +294,4 @@ jobs:
         working-directory: dist
         run: |
           sha256sum * > SHA256SUMS-windows.txt && cat SHA256SUMS-windows.txt
-          gh release upload "v$VERSION" * --repo "$GITHUB_REPOSITORY" --clobber
-
-  publish-macos:
-    needs: [version, release, test-macos, install-macos]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      VERSION: ${{ needs.version.outputs.version }}
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/download-artifact@v6
-        with:
-          name: build-macos
-          path: dist
-      - name: Upload to the release
-        working-directory: dist
-        run: |
-          sha256sum * > SHA256SUMS-macos.txt && cat SHA256SUMS-macos.txt
           gh release upload "v$VERSION" * --repo "$GITHUB_REPOSITORY" --clobber
