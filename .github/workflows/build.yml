@@ -111,7 +111,10 @@ jobs:
           systemctl is-enabled meshcore-companion
           systemctl is-active meshcore-companion
           test "$(/opt/meshcore-companion/meshcore-companion --version)" = "$VERSION"
-          sudo stat -c '%U %a %n' /etc/meshcore-companion/companion.env /var/lib/meshcore-companion
+          sudo stat -c '%U %a %n' /opt/meshcore-companion /etc/meshcore-companion/companion.env /var/lib/meshcore-companion
+          test "$(stat -c %a /opt/meshcore-companion)" = 755
+          test "$(sudo stat -c '%U %a' /etc/meshcore-companion/companion.env)" = "root 640"
+          test "$(sudo stat -c '%U %a' /var/lib/meshcore-companion)" = "meshcore 700"
       - name: An app can connect over the LAN address
         run: |
           lan=$(hostname -I | awk '{print $1}')
@@ -156,6 +159,10 @@ jobs:
           tar -xzf "dist/meshcore-companion-$VERSION-darwin-arm64.tar.gz"
           cd "meshcore-companion-$VERSION-darwin-arm64"
           sudo MQTT_URL=mqtt://127.0.0.1:1 BRIDGE_SECRET=ci ./install.sh --non-interactive --user "$USER"
+          base="/Library/Application Support/MeshCoreCompanion"
+          test "$(stat -f %Lp "$base/bin")" = 755
+          test "$(stat -f '%Su %Lp' "$base/companion.env")" = "$USER 600"
+          test "$(stat -f '%Su %Lp' "$base/state")" = "$USER 700"
           sudo launchctl print system/io.github.nasticmc.meshcore-companion | grep 'state = running'
           test "$("/Library/Application Support/MeshCoreCompanion/bin/meshcore-companion" --version)" = "$VERSION"
       - name: An app can connect over the LAN address

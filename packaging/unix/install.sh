@@ -134,6 +134,7 @@ else
     case $value in *"
 "*) die "values cannot contain line breaks" ;; esac
   done
+  (
   umask 077
   {
     echo "# MeshCore virtual companion settings: see companion.env.example in the release"
@@ -152,6 +153,7 @@ else
     echo "STATE_DIR=$STATE"
     if [ -n "$LOG" ]; then echo "LOG_FILE=$LOG"; fi
   } > "$CONF.tmp"
+  )
   mv "$CONF.tmp" "$CONF"
 fi
 # Readable by the service account only (and root).
@@ -165,6 +167,8 @@ CONFIGURED=1
 # --- files -----------------------------------------------------------------
 say "Installing $BIN"
 mkdir -p "$BIN_DIR"
+chmod 0755 "$BIN_DIR"
+[ "$OS" = Darwin ] && chmod 0755 "$BASE"
 cp "$HERE/$NAME" "$BIN.new"
 chmod 0755 "$BIN.new"
 mv -f "$BIN.new" "$BIN"
