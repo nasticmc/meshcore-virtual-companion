@@ -47,6 +47,57 @@ export function readPacket(bytes) {
   return { header, routeType, payloadType: (header >> 2) & 15, payloadVersion: header >> 6, transportCodes, pathLen, path, payload };
 }
 
+// Dispatcher::tryParsePacket: how the firmware parses a packet heard over the radio, or one
+// handed to it by CMD_SEND_RAW_PACKET. Unlike Packet::readFrom it refuses payload versions
+// above 1 and path hash size 4, and it allows an empty payload.
+export function parseRawPacket(bytes) {
+  if (!Buffer.isBuffer(bytes) || bytes.length < 2 || bytes.length > 255) return null;
+  const header = bytes[0];
+  if ((header >> 6) > 1) return null;
+  const routeType = header & 3;
+  let i = 1, transportCodes = [0, 0];
+  if (routeType === ROUTE.TRANSPORT_FLOOD || routeType === ROUTE.TRANSPORT_DIRECT) {
+    if (bytes.length < 6) return null;
+    transportCodes = [bytes.readUInt16LE(1), bytes.readUInt16LE(3)];
+    i = 5;
+  }
+  const pathLen = bytes[i++];
+  if ((pathLen >> 6) === 3) return null;
+  const pathBytes = pathByteLen(pathLen);
+  if (pathBytes > MAX_PATH_SIZE || i + pathBytes > bytes.length) return null;
+  const path = Buffer.from(bytes.subarray(i, i + pathBytes));
+  const payload = Buffer.from(bytes.subarray(i + pathBytes));
+  if (payload.length > MAX_PACKET_PAYLOAD) return null;
+  return { header, routeType, payloadType: (header >> 2) & 15, payloadVersion: header >> 6, transportCodes, pathLen, path, payload };
+}
+
+// mesh::isValidUtf8TextAndPadding (helpers/UTF8Helpers.h): the text of a direct message must
+// be UTF-8 without control characters, followed only by zero padding, apart from the
+// optional extended attempt byte straight after the terminating NUL.
+export function isValidUtf8TextAndPadding(data) {
+  let offset = 0, seenNull = false, nullPos = 0;
+  while (offset < data.length) {
+    const first = data[offset];
+    if (seenNull) {
+      if (first === 0 || (offset === nullPos + 1 && first >= 4 && first !== 0xff)) offset++;
+      else return false;
+      continue;
+    }
+    if (first === 0) { seenNull = true; nullPos = offset++; continue; }
+    let size;
+    if (first < 0x20 && first !== 0x09 && first !== 0x0a && first !== 0x0d) return false;
+    if (first <= 0x7f) size = 1;
+    else if (first >= 0xc2 && first <= 0xdf) size = 2;
+    else if (first >= 0xe0 && first <= 0xef) size = 3;
+    else if (first >= 0xf0 && first <= 0xf4) size = 4;
+    else return false;
+    if (offset + size > data.length) return false;
+    for (let k = 1; k < size; k++) if ((data[offset + k] & 0xc0) !== 0x80) return false;
+    offset += size;
+  }
+  return true;
+}
+
 // Packet::writeTo
 export function writePacket({ routeType, payloadType, payloadVersion = 0, transportCodes = [0, 0], pathLen = 0, path = Buffer.alloc(0), payload }) {
   const header = ((payloadVersion & 3) << 6) | ((payloadType & 15) << 2) | (routeType & 3);

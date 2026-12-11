@@ -156,22 +156,27 @@ The companion does what the firmware's `examples/companion_radio/MyMesh.cpp` and
 
 ### Protocol coverage
 
-It reports firmware version code 14 and supports:
+It reports firmware version code 14 (`v1.19.0`, build date `3 Dec 2026`) and answers every companion command with the same reply frames, error codes and length checks as that firmware. `test/companion-parity.test.js` covers the cases where that is easy to get wrong. It supports:
 
 - Device query, app start and self info, name, location, time, adverts (zero-hop and flood), and radio, tuning and other settings (stored and reported back).
 - Contacts: added automatically from verified adverts, following the app's manual-add, contact-type and hop-limit settings. Get, add, update, remove, reset path, share, export and import, and advert paths.
-- Direct messages with ACKs (`PUSH_CODE_SEND_CONFIRMED`), path learning from path returns, reciprocal paths, multi-ACKs, and the CLI data and CLI command text types. Signed room posts.
+- Direct messages with ACKs (`PUSH_CODE_SEND_CONFIRMED`), path learning from path returns, reciprocal paths, multi-ACKs, and the CLI data and CLI command text types. A CLI command from a contact that has the remote CLI permission is run here and answered, as on the firmware. Signed room posts.
 - Channels: 40 slots with Public preconfigured. Channel text and channel data, sent and received.
-- Repeater and room login, status, telemetry, binary and anonymous requests, path discovery, trace, raw data, raw packets, control data, flood scopes, signing, stats and a small CLI (`ver`, `board`, `get/set name`, `clock`, `get radio`, `get public.key`).
+- Repeater and room login, status, telemetry, binary and anonymous requests, path discovery, trace, raw data, raw packets (`CMD_SEND_RAW_PACKET`), control data, flood scopes, signing and stats.
+- The companion CLI (`CMD_RUN_CLI_COMMAND`): `ver`, `board`, `get/set name`, `set pin`, `get/set ble.name`, `get/set tz.offset`, the radio settings (`get/set radio`, `freq`, `tx`, `af`, `dutycycle`, `rxdelay`, `txdelay`, `direct.txdelay`, `multi.acks`, `path.hash.mode`, `int.thresh`, `cad`, `agc.reset.interval`, `radio.rxgain`), the GPS commands (answered as on a board without GPS) and `reboot`. Replies use the firmware's wording and number formatting.
+- Reboot (`CMD_REBOOT` with "reboot") drops the app connection and clears what a restart clears; the service keeps running. Factory reset (`CMD_FACTORY_RESET` with "reset") wipes contacts, channels, settings and queued messages, then drops the connection.
 - Incoming messages wait for the app (`PUSH_CODE_MSG_WAITING`, then "sync next message") and survive restarts. Every bridged packet also goes to the app's RX log.
 
 ### Differences from a hardware companion
 
 - There is no radio. Radio parameters and TX power are stored but only affect the ACK timeout estimates sent to the app. SNR and RSSI read 0, and the battery always reads 4.2 V.
-- It never repeats packets, and refuses client repeat mode.
+- It never repeats packets. Client repeat mode is stored and reported back (on the allowed repeat frequencies, as on the firmware) but has no effect.
 - One app connection at a time. A new connection replaces the old one, as in the firmware.
-- Private key import and factory reset are disabled. Key export is disabled unless `ALLOW_KEY_EXPORT=1`.
-- The clock is the host clock. "Set time" is accepted but ignored, so keep the host on NTP.
+- Private key import is disabled, as in firmware builds without `ENABLE_PRIVATE_KEY_IMPORT`. Key export (the firmware's 64-byte private key) is disabled unless `ALLOW_KEY_EXPORT=1`.
+- Factory reset keeps the node's identity key, which belongs to the service configuration. The firmware erases it and makes a new one.
+- The clock is the host clock. "Set time" with a time before it is refused, as on the firmware, and a later time is accepted but not applied, so keep the host on NTP.
+- The offline message queue holds 256 messages instead of 16, and survives restarts. When it is full it drops messages the way the firmware does: the oldest channel message first, otherwise the new message.
+- A few firmware quirks are not copied: sending on an unconfigured channel slot is refused with `ERR_CODE_NOT_FOUND` rather than encrypted with an all-zero key, and names and channel text are cut at a UTF-8 character boundary rather than mid-character.
 
 ## Security
 

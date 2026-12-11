@@ -8,16 +8,17 @@ import { sharedSecret } from '../direct.js';
 import { encodeAdvert } from '../identity.js';
 import {
   ADV_TYPE, MAX_PACKET_PAYLOAD, OUT_PATH_UNKNOWN, PAYLOAD, ROUTE, channelHash, cString, encodeAdvertData,
-  encryptThenMac, estimateAirtimeMs, isDirect, isFlood, isValidPathLen, macThenDecrypt, packetHash, parseAdvertData,
-  pathByteLen, readPacket, sha256, transportCode, utf8Prefix, writePacket,
+  encryptThenMac, estimateAirtimeMs, isDirect, isFlood, isValidPathLen, isValidUtf8TextAndPadding, macThenDecrypt,
+  packetHash, parseAdvertData, parseRawPacket, pathByteLen, readPacket, sha256, transportCode, utf8Prefix, writePacket,
 } from './codec.js';
+import { runNodeCli } from './node-cli.js';
 import {
   AUTO_ADD, CMD, ERR, FIRMWARE_VER_CODE, MAX_ANON_CONTACTS, MAX_CONTACTS, MAX_FRAME_SIZE, MAX_GROUP_CHANNELS,
   MAX_SIGN_DATA_LEN, MAX_TEXT_LEN, PUBLIC_GROUP_PSK, PUSH, REQ_TYPE, RESP, STATS_TYPE, TELEM_MODE, TELEM_PERM, TXT_TYPE,
 } from './protocol.js';
 
 const FIRMWARE_VERSION = 'v1.19.0';
-const FIRMWARE_BUILD_DATE = '8 Dec 2026';
+const FIRMWARE_BUILD_DATE = '3 Dec 2026';
 const MANUFACTURER = 'MQTT Virtual Companion';
 const OFFLINE_QUEUE_SIZE = 256;
 const EXPECTED_ACK_TABLE_SIZE = 64;
@@ -26,6 +27,7 @@ const SEEN_TABLE_SIZE = 4096;
 const MAX_CONNECTIONS = 16;
 const TXT_ACK_DELAY = 200;
 const SERVER_RESPONSE_DELAY = 300;
+const CLI_REPLY_DELAY = 600;
 const BATTERY_MV = 4200; // a virtual device has no battery; report "full"
 const REPEAT_FREQ_RANGES = [[433000, 433000], [869495, 869495], [918000, 918000]];
 
@@ -33,8 +35,12 @@ const DEFAULT_PREFS = {
   name: '', lat: 0, lon: 0, freqKhz: 915000, bwHz: 250000, sf: 10, cr: 5, txPower: 20, maxTxPower: 22,
   multiAcks: 0, advertLocPolicy: 0, telemetryBase: 0, telemetryLoc: 0, telemetryEnv: 0, manualAddContacts: 0,
   autoaddConfig: 0, autoaddMaxHops: 0, pathHashMode: 0, rxDelayBase: 0, airtimeFactor: 1, blePin: 0,
-  defaultScopeName: '', defaultScopeKey: '00000000000000000000000000000000',
+  defaultScopeName: '', defaultScopeKey: '00000000000000000000000000000000', clientRepeat: 0,
+  // CLI-only settings; they are stored and reported but there is no radio for them to tune
+  txDelayFactor: 0.5, directTxDelayFactor: 0.2, intThresh: 0, cadEnabled: false, rxGain: 0, agcResetInterval: 0,
+  tzOffset: 0, bleName: '',
 };
+const f32 = Math.fround;
 
 const u32 = value => { const b = Buffer.alloc(4); b.writeUInt32LE(value >>> 0); return b; };
 const i32 = value => { const b = Buffer.alloc(4); b.writeInt32LE(value | 0); return b; };
@@ -96,6 +102,7 @@ export class VirtualCompanion extends EventEmitter {
     this.channels = Array.from({ length: MAX_GROUP_CHANNELS }, () => null);
     this.offlineQueue = [];
     this.appTargetVer = 0;
+    this.initialChannels = initialChannels;
     this.load(initialChannels);
 
     this.secrets = new Map();
@@ -134,13 +141,33 @@ export class VirtualCompanion extends EventEmitter {
       this.appTargetVer = state.appTargetVer ?? 0;
       return;
     }
+    this.resetChannels(initialChannels);
+    this.save();
+  }
+
+  resetChannels(initialChannels) {
+    this.channels = Array.from({ length: MAX_GROUP_CHANNELS }, () => null);
     this.channels[0] = { name: 'Public', secret: Buffer.from(PUBLIC_GROUP_PSK, 'base64') };
     let idx = 1;
     for (const ch of initialChannels) {
       if (idx >= MAX_GROUP_CHANNELS) break;
       this.channels[idx++] = { name: ch.name.slice(0, 31), secret: Buffer.from(ch.key, 'hex') };
     }
+  }
+
+  // CMD_FACTORY_RESET: the firmware erases its file system and restarts. Contacts, channels,
+  // settings and queued messages are wiped here too. The identity key is kept: it belongs to
+  // the service's configuration, not to the app.
+  factoryReset() {
+    this.emit('log', 'Factory reset requested by the app');
+    this.contacts.clear(); this.anonContacts.clear(); this.advertBlobs.clear(); this.secrets.clear();
+    this.offlineQueue = [];
+    this.appTargetVer = 0;
+    this.prefs = { ...DEFAULT_PREFS, name: hex(this.identity.publicKey.subarray(0, 4)) };
+    this.resetChannels(this.initialChannels);
     this.save();
+    this.ok();
+    this.reboot();
   }
 
   save() {
@@ -167,6 +194,22 @@ export class VirtualCompanion extends EventEmitter {
   attachClient(client) { this.client = client; this.emit('client', true); }
   detachClient(client) { if (this.client === client) { this.client = null; this.emit('client', false); } }
   get appConnected() { return !!this.client; }
+
+  // What the app sees of a firmware restart: the connection drops and the RAM-only state
+  // (pending requests, room/repeater connections, flood scope override, signing buffer,
+  // advert paths, expected ACKs) is gone. Saved state and the offline message queue are kept.
+  reboot() {
+    this.emit('log', 'Restart requested by the app');
+    this.save(); this.stateFile?.flush();
+    this.clearPending();
+    this.connections.clear();
+    this.sendScope = Buffer.alloc(16); this.sendUnscoped = false;
+    this.signData = null;
+    this.advertPaths.clear();
+    this.expectedAcks = [];
+    const client = this.client;
+    if (client) { this.detachClient(client); client.close?.(); }
+  }
 
   writeFrame(...parts) {
     const frame = Buffer.concat(parts.map(p => (typeof p === 'number' ? Buffer.from([p & 0xff]) : p)));
@@ -212,6 +255,8 @@ export class VirtualCompanion extends EventEmitter {
   // ---------- outbound packets
 
   get transmitReady() { return this.sendEnabled && this.canTransmit(); }
+  // the firmware's packet pool is exhausted: every send command then answers ERR_CODE_TABLE_FULL
+  get txFull() { return this.txQueue.length >= this.txQueueLimit; }
 
   dispatch(packet, delayMs = 0) {
     const bytes = writePacket(packet);
@@ -223,6 +268,13 @@ export class VirtualCompanion extends EventEmitter {
     };
     if (delayMs > 0) this.later(enqueue, delayMs); else enqueue();
     return bytes;
+  }
+
+  // Dispatcher::sendPacket for CMD_SEND_RAW_PACKET: the bytes go out as given, and are not
+  // added to the seen table, so the packet is processed if it is heard back.
+  dispatchRaw(bytes, flood) {
+    this.txQueue.push({ bytes: Buffer.from(bytes), flood });
+    this.pumpTx();
   }
 
   pumpTx() {
@@ -303,12 +355,16 @@ export class VirtualCompanion extends EventEmitter {
 
   // ---------- offline message queue
 
+  // MyMesh::addToOfflineQueue: when full, the oldest channel message makes room; with no
+  // channel message to drop, the new message is lost.
   queueFrame(frame) {
+    let stored = true;
     if (this.offlineQueue.length >= OFFLINE_QUEUE_SIZE) {
       const channelIdx = this.offlineQueue.findIndex(f => [RESP.CHANNEL_MSG_RECV, RESP.CHANNEL_MSG_RECV_V3, RESP.CHANNEL_DATA_RECV].includes(f[0]));
-      this.offlineQueue.splice(channelIdx >= 0 ? channelIdx : 0, 1);
+      if (channelIdx >= 0) this.offlineQueue.splice(channelIdx, 1);
+      else { stored = false; this.emit('log', 'Offline message queue full; message dropped'); }
     }
-    this.offlineQueue.push(frame.subarray(0, MAX_FRAME_SIZE));
+    if (stored) this.offlineQueue.push(frame.subarray(0, MAX_FRAME_SIZE));
     this.save();
     this.writeFrame(PUSH.MSG_WAITING);
     this.emit('message', frame);
@@ -324,11 +380,13 @@ export class VirtualCompanion extends EventEmitter {
   receive(bytes) {
     // The broker echoes our own publishes back; they were never heard over the air.
     if (this.ownTx.delete(hex(bytes))) return;
-    const packet = readPacket(bytes);
-    if (!packet) { this.stats.recvErrors++; return; }
-    this.stats.recv++; if (isFlood(packet)) this.stats.recvFlood++; else this.stats.recvDirect++;
-    this.stats.rxAirMs += this.airtime(bytes.length);
+    // Dispatcher::checkRecv logs every frame the radio hears before parsing it
     if (bytes.length + 3 <= MAX_FRAME_SIZE) this.writeFrame(PUSH.LOG_RX_DATA, 0, 0, bytes);
+    this.stats.recv++;
+    const packet = parseRawPacket(bytes);
+    if (!packet) return;
+    if (isFlood(packet)) this.stats.recvFlood++; else this.stats.recvDirect++;
+    this.stats.rxAirMs += this.airtime(bytes.length);
     try { this.onRecvPacket(packet); } catch (error) { this.emit('log', `Packet handling failed: ${error.message}`); }
   }
 
@@ -446,10 +504,9 @@ export class VirtualCompanion extends EventEmitter {
       const timestamp = data.readUInt32LE(0);
       const txtType = data[4] >> 2;
       const textOffset = txtType === TXT_TYPE.SIGNED_PLAIN ? 9 : 5;
-      if (data.length < textOffset) return;
+      if (data.length < textOffset || !isValidUtf8TextAndPadding(data.subarray(textOffset))) return;
       const nul = data.indexOf(0, textOffset);
       const textBytes = data.subarray(textOffset, nul < 0 ? data.length : nul);
-      try { new TextDecoder('utf-8', { fatal: true }).decode(textBytes); } catch { return; }
       this.markConnectionActive(contact);
       if (txtType === TXT_TYPE.PLAIN) {
         contact.lastmod = this.now();
@@ -457,8 +514,22 @@ export class VirtualCompanion extends EventEmitter {
         const end = 5 + textBytes.length;
         const ack = Buffer.concat([sha256(data.subarray(0, end), contact.publicKey).subarray(0, 4), Buffer.from([data[end + 1] ?? 0]), randomBytes(1)]);
         this.acknowledge(pkt, contact, secret, ack);
-      } else if (txtType === TXT_TYPE.CLI_DATA || txtType === TXT_TYPE.CLI_COMMAND) {
+      } else if (txtType === TXT_TYPE.CLI_DATA) {
         this.queueContactMessage(contact, txtType, pkt, timestamp, Buffer.alloc(0), textBytes);
+      } else if (txtType === TXT_TYPE.CLI_COMMAND) {
+        // MyMesh::onCLICommandRecv: contacts with the remote CLI permission (flags bit 4) have
+        // the command run here and get the reply as CLI data; for others it is a message.
+        if (!(contact.flags & 0x10)) {
+          this.queueContactMessage(contact, txtType, pkt, timestamp, Buffer.alloc(0), textBytes);
+          return;
+        }
+        let reply = this.runCli(textBytes.toString('utf8'));
+        if (!reply) return;
+        reply = utf8Prefix(reply, MAX_TEXT_LEN + 3);
+        let now = this.uniqueTime();
+        if (now === timestamp) now++;
+        const payload = this.datagram(contact, Buffer.concat([u32(now), Buffer.from([TXT_TYPE.CLI_DATA << 2]), reply]));
+        if (payload) this.sendToContact(contact, PAYLOAD.TXT_MSG, payload, CLI_REPLY_DELAY);
       } else if (txtType === TXT_TYPE.SIGNED_PLAIN) {
         if (timestamp > contact.syncSince) contact.syncSince = timestamp;
         contact.lastmod = this.now();
@@ -521,10 +592,11 @@ export class VirtualCompanion extends EventEmitter {
       this.pending.login = null;
       if (data.subarray(4, 6).toString('latin1') === 'OK') {
         this.writeFrame(PUSH.LOGIN_SUCCESS, 0, prefix6);
-      } else if (data.length > 12 && data[4] === 0) {
-        const keepAlive = data[5] * 16;
+      } else if (data[4] === 0) { // RESP_SERVER_LOGIN_OK; fields a short reply lacks read as 0
+        const at = k => data[k] ?? 0;
+        const keepAlive = at(5) * 16;
         if (keepAlive > 0) this.startConnection(contact, keepAlive);
-        this.writeFrame(PUSH.LOGIN_SUCCESS, data[6], prefix6, u32(tag), data[7], data[12]);
+        this.writeFrame(PUSH.LOGIN_SUCCESS, at(6), prefix6, u32(tag), at(7), at(12));
       } else {
         this.writeFrame(PUSH.LOGIN_FAIL, 0, prefix6);
       }
@@ -606,12 +678,10 @@ export class VirtualCompanion extends EventEmitter {
       const hops = pkt.pathLen & 63;
       const tooFar = this.prefs.autoaddMaxHops > 0 && hops >= this.prefs.autoaddMaxHops;
       if (!this.shouldAutoAdd(advert.type) || tooFar) {
-        this.advertBlobs.set(key, raw);
         this.onDiscoveredContact(candidate, true, pkt);
         return;
       }
       if (this.contacts.size >= MAX_CONTACTS && !this.evictOldest()) {
-        this.advertBlobs.set(key, raw);
         this.onDiscoveredContact(candidate, true, pkt);
         this.writeFrame(PUSH.CONTACTS_FULL);
         return;
@@ -686,6 +756,7 @@ export class VirtualCompanion extends EventEmitter {
   requireTransmit() {
     if (!this.sendEnabled) { this.disabled(); return false; }
     if (!this.canTransmit()) { this.err(ERR.BAD_STATE); return false; }
+    if (this.txFull) { this.err(ERR.TABLE_FULL); return false; }
     return true;
   }
 
@@ -701,7 +772,7 @@ export class VirtualCompanion extends EventEmitter {
         this.appTargetVer = f[1]; this.save();
         const date = Buffer.alloc(12); Buffer.from(FIRMWARE_BUILD_DATE).copy(date);
         return this.writeFrame(RESP.DEVICE_INFO, FIRMWARE_VER_CODE, MAX_CONTACTS / 2, MAX_GROUP_CHANNELS, u32(this.prefs.blePin),
-          date, fixed(MANUFACTURER, 40), fixed(FIRMWARE_VERSION, 20), 0, this.prefs.pathHashMode);
+          date, fixed(MANUFACTURER, 40), fixed(FIRMWARE_VERSION, 20), this.prefs.clientRepeat ? 1 : 0, this.prefs.pathHashMode);
       }
       case CMD.APP_START: {
         if (len < 8) break;
@@ -791,7 +862,11 @@ export class VirtualCompanion extends EventEmitter {
         this.prefs.lat = lat; this.prefs.lon = lon; this.save(); return this.ok();
       }
       case CMD.GET_DEVICE_TIME: return this.writeFrame(RESP.CURR_TIME, u32(this.now()));
-      case CMD.SET_DEVICE_TIME: if (len < 5) break; return this.ok(); // the host clock is authoritative
+      case CMD.SET_DEVICE_TIME: {
+        // The host clock is used as is; like the firmware, a time earlier than it is refused.
+        if (len < 5) break;
+        return f.readUInt32LE(1) >= this.now() ? this.ok() : this.err(ERR.ILLEGAL_ARG);
+      }
       case CMD.SEND_SELF_ADVERT: {
         if (!this.requireTransmit()) return;
         const payload = this.selfAdvertPayload();
@@ -824,9 +899,9 @@ export class VirtualCompanion extends EventEmitter {
         this.save(); return this.ok();
       }
       case CMD.REMOVE_CONTACT: {
-        const c = len >= 33 ? this.contacts.get(hex(f.subarray(1, 33))) : null;
+        const c = len >= 33 ? this.lookupContact(f.subarray(1, 33)) : null;
         if (!c) return this.err(ERR.NOT_FOUND);
-        this.contacts.delete(c.key); this.advertBlobs.delete(c.key); this.secrets.delete(c.key); this.connections.delete(c.key);
+        this.contacts.delete(c.key); this.anonContacts.delete(c.key); this.advertBlobs.delete(c.key); this.secrets.delete(c.key); this.connections.delete(c.key);
         this.save(); return this.ok();
       }
       case CMD.SHARE_CONTACT: {
@@ -841,7 +916,7 @@ export class VirtualCompanion extends EventEmitter {
       }
       case CMD.GET_CONTACT_BY_KEY: {
         const c = len >= 33 ? this.lookupContact(f.subarray(1, 33)) : null;
-        if (!c || c.type === ADV_TYPE.NONE) return this.err(ERR.NOT_FOUND);
+        if (!c) return this.err(ERR.NOT_FOUND);
         return this.writeFrame(this.contactFrame(RESP.CONTACT, c));
       }
       case CMD.EXPORT_CONTACT: {
@@ -857,9 +932,10 @@ export class VirtualCompanion extends EventEmitter {
       case CMD.IMPORT_CONTACT: {
         if (len <= 2 + 32 + 64) break;
         const pkt = readPacket(Buffer.from(f.subarray(1)));
-        if (!pkt || pkt.payloadType !== PAYLOAD.ADVERT || pkt.payload.length < 100) return this.err(ERR.ILLEGAL_ARG);
+        if (!pkt || pkt.payloadType !== PAYLOAD.ADVERT) return this.err(ERR.ILLEGAL_ARG);
         this.ok();
-        this.onAdvertPacket({ ...pkt, routeType: ROUTE.FLOOD }, { imported: true });
+        const p = pkt.payload;
+        if (p.length >= 100 && !p.subarray(0, 32).equals(this.identity.publicKey)) this.onAdvertPacket({ ...pkt, routeType: ROUTE.FLOOD }, { imported: true });
         return;
       }
       case CMD.SYNC_NEXT_MESSAGE: {
@@ -871,10 +947,12 @@ export class VirtualCompanion extends EventEmitter {
       case CMD.SET_RADIO_PARAMS: {
         if (len < 11) break;
         const freq = f.readUInt32LE(1), bw = f.readUInt32LE(5), sf = f[9], cr = f[10], repeat = len > 11 ? f[11] : 0;
-        // There is no radio: the values are stored and reported back, and only affect airtime estimates.
-        if (repeat) return this.err(ERR.ILLEGAL_ARG);
+        // There is no radio: the values are stored and reported back, and only affect airtime
+        // estimates. The client repeat flag is stored and reported too; packets from the bridge
+        // are never sent back out.
+        if (repeat && !REPEAT_FREQ_RANGES.some(([lo, hi]) => freq >= lo && freq <= hi)) return this.err(ERR.ILLEGAL_ARG);
         if (freq < 150000 || freq > 2500000 || sf < 5 || sf > 12 || cr < 5 || cr > 8 || bw < 7000 || bw > 500000) return this.err(ERR.ILLEGAL_ARG);
-        Object.assign(this.prefs, { freqKhz: freq, bwHz: bw, sf, cr }); this.save(); return this.ok();
+        Object.assign(this.prefs, { freqKhz: freq, bwHz: bw, sf, cr, clientRepeat: repeat ? 1 : 0 }); this.save(); return this.ok();
       }
       case CMD.SET_RADIO_TX_POWER: {
         if (len < 2) break;
@@ -884,11 +962,13 @@ export class VirtualCompanion extends EventEmitter {
       }
       case CMD.SET_TUNING_PARAMS: {
         if (len < 9) break;
-        this.prefs.rxDelayBase = f.readUInt32LE(1) / 1000; this.prefs.airtimeFactor = f.readUInt32LE(5) / 1000;
+        this.prefs.rxDelayBase = f32(f32(f.readUInt32LE(1)) / 1000); this.prefs.airtimeFactor = f32(f32(f.readUInt32LE(5)) / 1000);
         this.save(); return this.ok();
       }
-      case CMD.GET_TUNING_PARAMS:
-        return this.writeFrame(RESP.TUNING_PARAMS, u32(Math.round(this.prefs.rxDelayBase * 1000)), u32(Math.round(this.prefs.airtimeFactor * 1000)));
+      case CMD.GET_TUNING_PARAMS: {
+        const scaled = value => u32(Math.trunc(f32(f32(value) * 1000)));
+        return this.writeFrame(RESP.TUNING_PARAMS, scaled(this.prefs.rxDelayBase), scaled(this.prefs.airtimeFactor));
+      }
       case CMD.SET_OTHER_PARAMS: {
         if (len < 2) break;
         this.prefs.manualAddContacts = f[1];
@@ -902,7 +982,10 @@ export class VirtualCompanion extends EventEmitter {
         if (f[2] >= 3) return this.err(ERR.ILLEGAL_ARG);
         this.prefs.pathHashMode = f[2]; this.save(); return this.ok();
       }
-      case CMD.REBOOT: return; // nothing to reboot; the firmware sends no reply either
+      case CMD.REBOOT: {
+        if (f.subarray(1, 7).toString('latin1') !== 'reboot') break;
+        return this.reboot(); // the firmware sends no reply
+      }
       case CMD.GET_BATT_AND_STORAGE: {
         const used = Math.ceil(JSON.stringify([...this.contacts.values()]).length / 1024);
         return this.writeFrame(RESP.BATT_AND_STORAGE, u16(BATTERY_MV), u32(used), u32(4096));
@@ -911,16 +994,20 @@ export class VirtualCompanion extends EventEmitter {
         if (!this.allowKeyExport) return this.disabled();
         const expanded = createHash('sha512').update(this.seed).digest();
         expanded[0] &= 248; expanded[31] &= 63; expanded[31] |= 64;
-        return this.writeFrame(RESP.PRIVATE_KEY, expanded.subarray(0, 32), this.identity.publicKey);
+        return this.writeFrame(RESP.PRIVATE_KEY, expanded);
       }
-      case CMD.IMPORT_PRIVATE_KEY: return this.disabled();
-      case CMD.FACTORY_RESET: return this.disabled();
+      case CMD.IMPORT_PRIVATE_KEY: if (len < 65) break; return this.disabled();
+      case CMD.FACTORY_RESET: {
+        if (f.subarray(1, 6).toString('latin1') !== 'reset') break;
+        return this.factoryReset();
+      }
       case CMD.SEND_RAW_DATA: {
         if (len < 6) break;
         const pathLen = f[1];
         if (!isValidPathLen(pathLen)) return this.err(ERR.UNSUPPORTED_CMD);
         const path = f.subarray(2, 2 + pathByteLen(pathLen)), i = 2 + path.length;
         if (i + 4 > len) return this.err(ERR.ILLEGAL_ARG);
+        if (len - i > MAX_PACKET_PAYLOAD) return this.err(ERR.TABLE_FULL);
         if (!this.requireTransmit()) return;
         this.sendDirect(PAYLOAD.RAW_CUSTOM, Buffer.from(f.subarray(i)), path, pathLen);
         return this.ok();
@@ -1018,7 +1105,7 @@ export class VirtualCompanion extends EventEmitter {
         this.prefs.blePin = pin; this.save(); return this.ok();
       }
       case CMD.GET_CUSTOM_VARS: return this.writeFrame(RESP.CUSTOM_VARS);
-      case CMD.SET_CUSTOM_VAR: return this.err(ERR.ILLEGAL_ARG);
+      case CMD.SET_CUSTOM_VAR: if (len < 4) break; return this.err(ERR.ILLEGAL_ARG); // no sensors to configure
       case CMD.GET_ADVERT_PATH: {
         if (len < 34) break;
         const found = this.advertPaths.get(hex(f.subarray(2, 9)));
@@ -1063,6 +1150,7 @@ export class VirtualCompanion extends EventEmitter {
         return this.writeFrame(RESP.DEFAULT_FLOOD_SCOPE, fixed(this.prefs.defaultScopeName, 31), Buffer.from(this.prefs.defaultScopeKey, 'hex'));
       case CMD.SEND_CONTROL_DATA: {
         if (len < 2 || !(f[1] & 0x80)) break;
+        if (len - 1 > MAX_PACKET_PAYLOAD) return this.err(ERR.TABLE_FULL);
         if (!this.requireTransmit()) return;
         this.sendZeroHop(PAYLOAD.CONTROL, Buffer.from(f.subarray(1)));
         return this.ok();
@@ -1077,17 +1165,19 @@ export class VirtualCompanion extends EventEmitter {
       case CMD.GET_ALLOWED_REPEAT_FREQ:
         return this.writeFrame(RESP.ALLOWED_REPEAT_FREQ, ...REPEAT_FREQ_RANGES.flat().map(u32));
       case CMD.SEND_RAW_PACKET: {
-        if (len < 4) break;
-        const raw = Buffer.from(f.subarray(2));
-        const pkt = readPacket(raw);
+        if (len < 4) break; // [cmd][priority][raw packet]; the priority does not matter here
+        if (this.sendEnabled && this.canTransmit() && this.txFull) return this.err(ERR.TABLE_FULL);
+        const pkt = parseRawPacket(Buffer.from(f.subarray(2)));
         if (!pkt) return this.err(ERR.ILLEGAL_ARG);
         if (!this.requireTransmit()) return;
-        this.dispatch(pkt);
+        this.dispatchRaw(f.subarray(2), isFlood(pkt));
         return this.ok();
       }
       case CMD.RUN_CLI_COMMAND: {
         if (len < 3) break;
-        return this.writeFrame(RESP.CLI_REPLY, Buffer.from(this.runCli(cString(f.subarray(1)))).subarray(0, MAX_FRAME_SIZE - 1));
+        const reply = this.runCli(cString(f.subarray(1)));
+        if (reply === null) return;
+        return this.writeFrame(RESP.CLI_REPLY, Buffer.from(reply).subarray(0, MAX_FRAME_SIZE - 1));
       }
       default: break;
     }
@@ -1136,20 +1226,7 @@ export class VirtualCompanion extends EventEmitter {
   }
 
   runCli(line) {
-    let command = line.trimStart(), prefix = '';
-    if (command.length > 4 && command[2] === '|') { prefix = command.slice(0, 3); command = command.slice(3); }
-    let reply;
-    if (command === 'ver') reply = `${FIRMWARE_VERSION} (Build: ${FIRMWARE_BUILD_DATE})`;
-    else if (command === 'board') reply = MANUFACTURER;
-    else if (command === 'get name') reply = `> ${this.prefs.name}`;
-    else if (command.startsWith('set name ')) {
-      const name = command.slice(9);
-      if (/[[\]\\:,?*]/.test(name) || !name) reply = 'Error, bad chars';
-      else { this.prefs.name = cString(utf8Prefix(name, 31)); this.save(); reply = 'OK'; }
-    } else if (command === 'clock') reply = `> ${new Date(this.now() * 1000).toISOString()}`;
-    else if (command === 'get radio') reply = `> ${this.prefs.freqKhz / 1000},${this.prefs.bwHz / 1000},${this.prefs.sf},${this.prefs.cr}`;
-    else if (command === 'get public.key') reply = `> ${hex(this.identity.publicKey)}`;
-    else reply = 'Unknown command';
-    return prefix + reply;
+    return runNodeCli(this, line, { version: FIRMWARE_VERSION, buildDate: FIRMWARE_BUILD_DATE, manufacturer: MANUFACTURER,
+      reboot: () => setImmediate(() => this.reboot()) });
   }
 }
