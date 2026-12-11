@@ -13,7 +13,7 @@ name: Build
 
 on:
   push:
-    branches: [main, 'claude/sharp-gates-udarn0']
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
