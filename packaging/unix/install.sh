@@ -301,7 +301,11 @@ Control:  sudo systemctl status|restart|stop $NAME
 Remove:   sudo $BIN_DIR/uninstall.sh
 EOF
 else
-  if launchctl print "system/$LABEL" 2>/dev/null | grep -q "state = running"; then say "The service is running and starts at boot."; else echo "The service did not start:"; tail -n 5 "$LOG_DIR/stderr.log" 2>/dev/null || true; fi
+  if launchctl print "system/$LABEL" 2>/dev/null | grep -q "state = running"; then say "The service is running and starts at boot."; else
+    echo "The service did not start:"
+    launchctl print "system/$LABEL" 2>&1 | grep -E "state =|last exit|spawn|reason" || true
+    tail -n 5 "$LOG_DIR/stderr.log" 2>/dev/null || true
+  fi
   tail -n 12 "$LOG" 2>/dev/null | cut -d' ' -f2- || true
   cat <<EOF
 

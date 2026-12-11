@@ -59,7 +59,8 @@ foreach ($file in @($Exe, $Wrapper, 'uninstall.ps1')) {
 
 # --- data directory, readable only by SYSTEM and Administrators --------------
 New-Item -ItemType Directory -Force -Path $DataDir, $State, $LogDir | Out-Null
-& icacls.exe $DataDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /T /Q | Out-Null
+# Set on the folder only: its files and subfolders inherit these entries.
+& icacls.exe $DataDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /Q | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "icacls failed on $DataDir" }
 
 # --- configuration -------------------------------------------------------------

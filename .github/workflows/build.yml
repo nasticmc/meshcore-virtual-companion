@@ -170,6 +170,15 @@ jobs:
           sudo ./install.sh --non-interactive --user "$USER"
           node ../scripts/smoke-test.mjs 127.0.0.1 5000 30
           test "$before" = "$(shasum -a 256 "$state/identity.key")"
+      - name: Diagnostics
+        if: failure()
+        run: |
+          base="/Library/Application Support/MeshCoreCompanion"
+          sudo launchctl print system/io.github.nasticmc.meshcore-companion || true
+          ls -la@ "$base" "$base/bin" /Library/Logs/MeshCoreCompanion || true
+          codesign -dvv "$base/bin/meshcore-companion" || true
+          sudo log show --last 5m --style compact --predicate 'eventMessage CONTAINS[c] "meshcore"' | tail -n 60 || true
+          sudo -u "$USER" "$base/bin/meshcore-companion" --config "$base/companion.env" & pid=$!; sleep 5; kill $pid || true
       - name: Service log
         if: always()
         run: |
