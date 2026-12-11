@@ -12,44 +12,94 @@ The project has two programs:
 - **TCP companion** (`npm run companion`): the main mode, described below.
 - **Web preview** (`npm start`): the earlier experimental browser UI for channel chat. See [Web preview](#web-preview).
 
-## Quick start
+## Install
 
-Requires Node.js 20 or later.
+Download the archive for your system from the [latest release](https://github.com/nasticmc/meshcore-virtual-companion/releases/latest). Each one is a standalone program (Node.js is built in) with an installer that sets it up as a service that starts at boot and listens on the LAN.
+
+| System | Archive | Install |
+| --- | --- | --- |
+| Windows 10/11 (x64) | `meshcore-companion-<version>-win-x64.zip` | Extract, double-click `install.cmd` |
+| macOS, Apple silicon / Intel | `...-darwin-arm64.tar.gz` / `...-darwin-x64.tar.gz` | Extract, `sudo ./install.sh` |
+| Linux x64 / arm64 (systemd) | `...-linux-x64.tar.gz` / `...-linux-arm64.tar.gz` | Extract, `sudo ./install.sh` |
+| Anything with Node.js 20+ | `meshcore-companion-<version>.cjs` | `node meshcore-companion-<version>.cjs --config companion.env` |
 
 ```sh
-npm ci
-MQTT_URL=mqtt://broker.lan:1883 BRIDGE_SECRET='...' ENABLE_SEND=1 TCP_HOST=192.168.1.20 npm run companion
+tar -xzf meshcore-companion-1.0.12-linux-x64.tar.gz
+cd meshcore-companion-1.0.12-linux-x64
+sudo ./install.sh
 ```
 
-Set `TCP_HOST` to this machine's LAN address. The default, `127.0.0.1`, cannot be reached from a phone. On start it logs its public key prefix, name and listening address:
+The installer asks for the broker URL, broker credentials, bridge secret and whether to allow transmitting, then:
 
-```
-Bridge connected
-Companion 7c7f6738 "7c7f6738" listening on 192.168.1.20:5000
-Transmitting through the bridge is enabled.
-```
+- installs the program and a configuration file readable only by the service account,
+- registers the service: a systemd unit on Linux (running as a `meshcore` system user it creates), a launchd daemon on macOS (running as the user who ran `sudo`, or `--user NAME`), a Windows service (`MeshCoreCompanion`, through the bundled [WinSW](https://github.com/winsw/winsw) wrapper),
+- sets it to listen on every interface, accepting apps only from private LAN addresses (see [LAN access](#lan-access)),
+- opens the port to private networks in the host firewall if one is active (ufw or firewalld on Linux, the application firewall on macOS, Windows Defender Firewall for Private and Domain networks); pass `--no-firewall` / `-NoFirewall` to skip this,
+- starts the service and shows its log, including the addresses apps can connect to.
+
+Run the installer of a newer release to upgrade: it replaces the program and keeps the configuration and state. `--non-interactive` (`-NonInteractive` on Windows) takes the answers from the `MQTT_URL`, `BRIDGE_SECRET`, `MQTT_USERNAME`, `MQTT_PASSWORD`, `ENABLE_SEND`, `TCP_PORT` and `TCP_ALLOW` environment variables instead.
+
+| | Linux | macOS | Windows |
+| --- | --- | --- | --- |
+| Program | `/opt/meshcore-companion/` | `/Library/Application Support/MeshCoreCompanion/bin/` | `C:\Program Files\MeshCoreCompanion\` |
+| Configuration | `/etc/meshcore-companion/companion.env` | `/Library/Application Support/MeshCoreCompanion/companion.env` | `C:\ProgramData\MeshCoreCompanion\companion.env` |
+| State | `/var/lib/meshcore-companion/` | `/Library/Application Support/MeshCoreCompanion/state/` | `C:\ProgramData\MeshCoreCompanion\state\` |
+| Log | `journalctl -u meshcore-companion -f` | `/Library/Logs/MeshCoreCompanion/companion.log` | `C:\ProgramData\MeshCoreCompanion\logs\companion.log` |
+| Restart | `sudo systemctl restart meshcore-companion` | `sudo launchctl kickstart -k system/io.github.nasticmc.meshcore-companion` | `Restart-Service MeshCoreCompanion` |
+| Remove | `sudo /opt/meshcore-companion/uninstall.sh` | `sudo ".../MeshCoreCompanion/bin/uninstall.sh"` | `uninstall.cmd` in the program folder |
+
+Uninstalling keeps the configuration and state unless you add `--purge` (`-Purge` on Windows). On Windows, `C:\ProgramData\MeshCoreCompanion` is readable only by SYSTEM and Administrators, so edit the configuration as administrator.
 
 ### Connect an app
 
-- **MeshCore app**: add a new connection of type TCP/WiFi, with the `TCP_HOST` address and port `5000`.
+- **MeshCore app**: add a new connection of type TCP/WiFi, with this computer's LAN address and port `5000`. The log lists the addresses at startup (`Connect apps to 192.168.1.20:5000`).
 - **meshcore-cli**: `meshcore-cli -t 192.168.1.20 -p 5000 infos`
 - **meshcore_py**: `await MeshCore.create_tcp("192.168.1.20", 5000)`
 
 On first run the node is named after its public key prefix. Set a name in the app, then send an advert so others can find you.
 
+### LAN access
+
+The installed service listens on all interfaces (`TCP_HOST=0.0.0.0`) so it works whichever network or DHCP address the computer has, and `TCP_ALLOW` decides who may connect. The default, `private`, admits loopback, the private IPv4 ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), link-local addresses and IPv6 unique-local addresses; anything else is refused and logged. Add networks with commas, for example `TCP_ALLOW=private,100.64.0.0/10` to also admit Tailscale, or narrow it to one subnet or address. `TCP_ALLOW=any` turns the check off.
+
+To listen on one interface only, set `TCP_HOST` to its address instead. On Windows, the network must be set to Private for the firewall rule to apply; the installer warns when it is not.
+
+## Run from source
+
+Requires Node.js 20 or later.
+
+```sh
+npm ci
+MQTT_URL=mqtt://broker.lan:1883 BRIDGE_SECRET='...' ENABLE_SEND=1 TCP_HOST=0.0.0.0 npm run companion
+```
+
+Or put the settings in a file (see [`packaging/companion.env.example`](packaging/companion.env.example)) and run `npm run companion -- --config companion.env`. On start it logs its public key prefix, name and listening addresses:
+
+```
+Bridge connected
+Companion 7c7f6738 "7c7f6738" listening on 0.0.0.0:5000
+Connect apps to 192.168.1.20:5000
+Accepting app connections from: private
+Transmitting through the bridge is enabled.
+```
+
+The default `TCP_HOST`, `127.0.0.1`, cannot be reached from a phone.
+
 ## Configuration
 
-Set these in the process environment, never in files committed to git.
+Settings are environment variables. With `--config FILE` they are also read from `FILE`, one `KEY=value` per line; variables set in the environment take precedence. In the file, lines starting with `#` are comments, surrounding quotes are removed, and nothing else is interpreted, so values can contain `#` and `\` as they are. Never commit a configuration file with secrets to git.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `MQTT_URL` | required | Broker URL, `mqtt://` or `mqtts://` |
 | `BRIDGE_SECRET` | required | The bridge secret configured on the gateway: at most 15 UTF-8 bytes, may be empty |
 | `MQTT_USERNAME`, `MQTT_PASSWORD` | | Broker credentials |
-| `TCP_HOST` | `127.0.0.1` | Address to listen on. Use a specific LAN interface address, not `0.0.0.0`, unless every network on the host is trusted |
+| `TCP_HOST` | `127.0.0.1` | Address to listen on. `0.0.0.0` listens on every interface (the installers use this) |
 | `TCP_PORT` | `5000` | The same default port as WiFi companion firmware |
+| `TCP_ALLOW` | `private` | Who may connect: `private`, `loopback`, addresses and CIDR subnets, comma-separated, or `any`. See [LAN access](#lan-access) |
 | `ENABLE_SEND` | `0` | `1` allows transmitting through the bridge. Without it the app can read, but adverts, messages and requests get `RESP_CODE_DISABLED` and incoming DMs are not acknowledged |
-| `STATE_DIR` | `./state` | Persistent state. It must be owned by this user, with mode `0700` |
+| `STATE_DIR` | `./state` | Persistent state. On Linux and macOS it must be owned by this user, with mode `0700` |
+| `LOG_FILE` | | Write the log to this file, with timestamps, instead of standard output. Rotated at `LOG_MAX_BYTES` (default 5 MB), keeping one previous file |
 | `TX_INTERVAL_MS` | `100` | Minimum gap between packets published to the bridge |
 | `ALLOW_KEY_EXPORT` | `0` | `1` allows the app's "export private key" command |
 | `CHANNEL_KEY`, `CHANNEL_NAME` | | First run only: one extra channel (16- or 32-byte hex key) after Public. If the web preview has saved channels in `STATE_DIR`, those are imported instead |
@@ -61,32 +111,7 @@ Set these in the process environment, never in files committed to git.
 - `identity.key`: the node's Ed25519 seed. This file *is* the node's identity; losing it means a new node.
 - `companion.json`: name and settings, contacts with their learned paths, channels, and messages waiting for the app.
 
-Keys are stored unencrypted in owner-only files. Back the directory up somewhere secure.
-
-### Run as a service
-
-An example systemd unit. Keep the secrets in an environment file with mode `0600`:
-
-```ini
-# /etc/systemd/system/meshcore-companion.service
-[Unit]
-Description=MeshCore virtual companion
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-User=meshcore
-WorkingDirectory=/opt/meshcore-virtual-companion
-EnvironmentFile=/etc/meshcore-companion.env
-Environment=STATE_DIR=/var/lib/meshcore-companion
-ExecStart=/usr/bin/node src/companion-main.js
-Restart=on-failure
-
-[Install]
-WantedBy=multi-user.target
-```
-
-Create the state directory owned by `meshcore` with mode `0700` before the first start.
+Keys are stored unencrypted in owner-only files (on Windows, in a folder only SYSTEM and Administrators can read). Back the directory up somewhere secure.
 
 ## How it works
 
@@ -96,7 +121,9 @@ The companion does what the firmware's `examples/companion_radio/MyMesh.cpp` and
 
 | File | Purpose |
 | --- | --- |
-| `src/companion-main.js` | Entrypoint: configuration, state directory, MQTT bridge and TCP server |
+| `src/cli.js`, `src/bin.js` | Command line: `--config`, `--version`, log file, signals |
+| `src/companion-main.js` | Startup: configuration, state directory, MQTT bridge and TCP server |
+| `src/config-file.js`, `src/lan.js` | Configuration file parser; `TCP_ALLOW` address filter and LAN address listing |
 | `src/companion/tcp.js` | TCP framing (`<` + uint16 LE length for app to radio, `>` for radio to app), one app at a time |
 | `src/companion/companion.js` | The companion: command handling, packet handling, contacts, channels, message queue |
 | `src/companion/codec.js` | Packet encoding, encryption and MAC, transport codes, advert data, airtime estimates |
@@ -125,19 +152,26 @@ It reports firmware version code 14 and supports:
 
 ## Security
 
-- The TCP port has no authentication or encryption, like WiFi companion firmware. Anyone who can reach it controls the node, including sending as this identity and reading its messages. Bind it only to a trusted LAN interface and never expose it to the internet. A firewall rule limiting port 5000 to known devices is a good idea.
+- The TCP port has no authentication or encryption, like WiFi companion firmware. Anyone who can reach it controls the node, including sending as this identity and reading its messages. Only use it on a trusted LAN and never forward it from the internet. `TCP_ALLOW` refuses non-private addresses by default, but everyone on the LAN (or on a guest or public Wi-Fi network you join) can still connect: narrow `TCP_ALLOW` to your own devices or subnet where you can.
 - Anything published to the broker may be transmitted over LoRa by the gateway. Only enable `ENABLE_SEND` with the bridge operator's authorization.
 - Broker submission does not prove the gateway transmitted a packet. Only an ACK confirms that a direct message was delivered.
 - Do not run the TCP companion and the web preview with the same `STATE_DIR` at the same time. Both would answer as the same identity.
 
 ## Troubleshooting
 
-- **The app can't connect**: check that `TCP_HOST` is the LAN address the phone can reach, not `127.0.0.1`, and that the host firewall allows the port.
+- **The app can't connect**: use one of the addresses in the `Connect apps to` log line, check that `TCP_HOST` is not `127.0.0.1`, and that the host firewall allows the port. A `Refused connection from ...: not in TCP_ALLOW` log line means the app's address must be added to `TCP_ALLOW` (for example a VPN or Tailscale address). On Windows, make sure the network is set to Private.
+- **The service does not start**: look at the log (see [Install](#install)). `Startup failed: Set MQTT_URL and BRIDGE_SECRET` means the configuration file is incomplete.
 - **Sending fails with "disabled"**: start with `ENABLE_SEND=1`.
 - **Sending fails with a bad-state error**: the bridge is disconnected. The log shows `Bridge reconnecting` or `Bridge error`; check `MQTT_URL` and the credentials.
 - **Nothing is received**: check that `BRIDGE_SECRET` matches the gateway. With a wrong secret every packet fails the envelope checksum and is dropped. The app's RX log shows every packet that decoded.
 - **Messages are not delivered**: other nodes only learn about you from an advert, and you only get a DM ACK if the gateway transmitted the message and the recipient's reply reached a bridged gateway.
 - **"Unsafe state directory" at startup**: run `chmod 700` on it and make sure this user owns it.
+
+## Releases
+
+Every push to `main` runs `.github/workflows/build.yml`: the tests (Linux and macOS), the standalone builds, and on Linux, macOS and Windows runners, an install of the built release as a service, a connection over the runner's LAN address, an upgrade that must keep the identity, and an uninstall. When all pass it publishes a GitHub release tagged `v<major>.<minor>.<run number>`, taking major and minor from `package.json`. Pull requests run the same checks without releasing.
+
+`npm run build` makes the archives for the current system in `dist/`; `node scripts/build.mjs --targets linux-x64,linux-arm64,win-x64` cross-builds others (macOS archives must be built on macOS, which signs them ad hoc). The build bundles `src/bin.js` with esbuild and injects it into the official Node.js binary for each target as a [single executable application](https://nodejs.org/api/single-executable-applications.html), downloading those binaries from nodejs.org and checking them against the release's `SHA256SUMS.txt`. The binaries are not signed with a developer certificate, so Windows SmartScreen may warn on first run and macOS needs the quarantine flag removed (the installer does this).
 
 ## Testing
 

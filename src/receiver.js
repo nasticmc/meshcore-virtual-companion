@@ -10,7 +10,7 @@ export class BridgeReceiver extends EventEmitter {
     let initial=true, settle;
     const ready=new Promise(resolve=>{settle=resolve});
     const settleInitial=()=>{if(initial){initial=false;settle();}};
-    client.on('error',()=>{this.emit('status','error');settleInitial()});
+    client.on('error',error=>{this.emit('status','error');this.emit('failure',error);settleInitial()});
     client.on('reconnect',()=>this.emit('status','reconnecting'));
     client.on('close',()=>this.emit('status','disconnected'));
     client.on('message',(topic,payload)=>{if(topic!=='meshcore/bridge/packets')return;try{this.emit('packet',decodeFrame(payload,this.secret))}catch{this.emit('invalid')}});

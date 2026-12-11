@@ -3,13 +3,14 @@
 import { randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, fsyncSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { isOwnerOnly } from '../fs-safety.js';
 
 export function readJsonFile(file) {
   let fd;
   try {
     fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
     const st = fstatSync(fd);
-    if (!st.isFile() || (st.mode & 0o077) || (process.getuid && st.uid !== process.getuid())) throw new Error(`Unsafe state file ${file}`);
+    if (!st.isFile() || !isOwnerOnly(st)) throw new Error(`Unsafe state file ${file}`);
     return JSON.parse(readFileSync(fd, 'utf8'));
   } catch (error) {
     if (error.code === 'ENOENT') return undefined;

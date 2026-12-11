@@ -1,7 +1,8 @@
 // TCP transport for the companion protocol, matching the firmware's
 // SerialWifiInterface: app->radio frames are '<' + uint16 LE length + data,
 // radio->app frames are '>' + uint16 LE length + data. Like the firmware, only one
-// app is served at a time; a new connection replaces the previous one.
+// app is served at a time; a new connection replaces the previous one. An optional
+// `allow(address)` filter refuses connections from addresses outside the LAN.
 import net from 'node:net';
 import { MAX_FRAME_SIZE } from './protocol.js';
 
@@ -26,13 +27,19 @@ export function encodeFrame(frame, direction = 0x3e) {
 }
 
 export class CompanionTcpServer {
-  constructor(companion, { host = '127.0.0.1', port = 5000, log = () => {} } = {}) {
-    this.companion = companion; this.host = host; this.port = port; this.log = log;
+  constructor(companion, { host = '127.0.0.1', port = 5000, allow = null, log = () => {} } = {}) {
+    this.companion = companion; this.host = host; this.port = port; this.allow = allow; this.log = log;
     this.active = null;
     this.server = net.createServer(socket => this.accept(socket));
   }
 
   accept(socket) {
+    if (this.allow && !this.allow(socket.remoteAddress)) {
+      this.log(`Refused connection from ${socket.remoteAddress}: not in TCP_ALLOW`);
+      socket.on('error', () => {});
+      socket.destroy();
+      return;
+    }
     socket.setNoDelay(true);
     socket.setKeepAlive(true, 30_000);
     if (this.active) { this.log('New app connection replaces the previous one'); this.active.destroy(); }

@@ -1,0 +1,281 @@
+# Tests, builds the standalone binaries, installs each one as a service on a real
+# Linux, macOS and Windows runner, and, for every push to main, publishes them as
+# a GitHub release.
+#
+# Release versions are <major>.<minor> from package.json plus the workflow run
+# number, e.g. v1.0.57. Bump major or minor in package.json to start a new series.
+name: Build
+
+on:
+  push:
+    branches: [main, 'claude/sharp-gates-udarn0']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  # The release binaries embed this Node.js line.
+  NODE_VERSION: '24'
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: version
+        shell: bash
+        run: |
+          base=$(node -p "require('./package.json').version.split('.').slice(0, 2).join('.')")
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/main ]; then
+            version="$base.$GITHUB_RUN_NUMBER"
+          else
+            version="$base.$GITHUB_RUN_NUMBER-dev.${GITHUB_SHA::7}"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Version $version"
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, node: '20' }
+          - { os: ubuntu-latest, node: '24' }
+          - { os: macos-latest, node: '24' }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm test
+
+  build:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, targets: 'linux-x64,linux-arm64,win-x64', name: linux-windows }
+          - { os: macos-latest, targets: 'darwin-arm64,darwin-x64', name: macos }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - run: node scripts/build.mjs --targets ${{ matrix.targets }} --version ${{ needs.version.outputs.version }}
+      - name: Keep one copy of the portable bundle (from the Linux build)
+        if: runner.os == 'macOS'
+        run: rm dist/meshcore-companion-*.cjs
+      - uses: actions/upload-artifact@v5
+        with:
+          name: build-${{ matrix.name }}
+          if-no-files-found: error
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/meshcore-companion-*.cjs
+
+  # Installs the release as a service, checks that it starts and answers an app on
+  # the TCP port, upgrades it in place (the identity must survive), and removes it.
+  # The broker address is unreachable on purpose: the companion must still start.
+  install-linux:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v6
+        with:
+          name: build-linux-windows
+          path: dist
+      - name: Install as a systemd service
+        run: |
+          tar -xzf "dist/meshcore-companion-$VERSION-linux-x64.tar.gz"
+          cd "meshcore-companion-$VERSION-linux-x64"
+          sudo MQTT_URL=mqtt://127.0.0.1:1 BRIDGE_SECRET=ci ./install.sh --non-interactive
+          systemctl is-enabled meshcore-companion
+          systemctl is-active meshcore-companion
+          test "$(/opt/meshcore-companion/meshcore-companion --version)" = "$VERSION"
+          sudo stat -c '%U %a %n' /etc/meshcore-companion/companion.env /var/lib/meshcore-companion
+      - name: An app can connect over the LAN address
+        run: |
+          lan=$(hostname -I | awk '{print $1}')
+          node scripts/smoke-test.mjs "$lan" 5000 30
+      - name: Upgrade keeps the identity
+        run: |
+          before=$(sudo sha256sum /var/lib/meshcore-companion/identity.key)
+          cd "meshcore-companion-$VERSION-linux-x64"
+          sudo ./install.sh --non-interactive
+          node ../scripts/smoke-test.mjs 127.0.0.1 5000 30
+          test "$before" = "$(sudo sha256sum /var/lib/meshcore-companion/identity.key)"
+      - name: Service log
+        if: always()
+        run: sudo journalctl -u meshcore-companion --no-pager -o cat | tail -n 40
+      - name: Uninstall
+        run: |
+          sudo /opt/meshcore-companion/uninstall.sh --purge
+          if systemctl cat meshcore-companion >/dev/null 2>&1; then echo "The service is still installed"; exit 1; fi
+          test ! -e /opt/meshcore-companion && test ! -e /var/lib/meshcore-companion
+      - name: The arm64 binary runs
+        run: |
+          docker run --privileged --rm tonistiigi/binfmt --install arm64
+          tar -xzf "dist/meshcore-companion-$VERSION-linux-arm64.tar.gz"
+          out=$(docker run --rm --platform linux/arm64 -v "$PWD/meshcore-companion-$VERSION-linux-arm64:/app:ro" debian:bookworm-slim /app/meshcore-companion --version)
+          test "$out" = "$VERSION"
+      - name: The portable bundle runs
+        run: test "$(node "dist/meshcore-companion-$VERSION.cjs" --version)" = "$VERSION"
+
+  install-macos:
+    needs: [version, build]
+    runs-on: macos-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v6
+        with:
+          name: build-macos
+          path: dist
+      - name: Install as a launchd daemon
+        run: |
+          tar -xzf "dist/meshcore-companion-$VERSION-darwin-arm64.tar.gz"
+          cd "meshcore-companion-$VERSION-darwin-arm64"
+          sudo MQTT_URL=mqtt://127.0.0.1:1 BRIDGE_SECRET=ci ./install.sh --non-interactive --user "$USER"
+          sudo launchctl print system/io.github.nasticmc.meshcore-companion | grep 'state = running'
+          test "$("/Library/Application Support/MeshCoreCompanion/bin/meshcore-companion" --version)" = "$VERSION"
+      - name: An app can connect over the LAN address
+        run: |
+          lan=$(ipconfig getifaddr en0 || echo 127.0.0.1)
+          node scripts/smoke-test.mjs "$lan" 5000 30
+      - name: Upgrade keeps the identity
+        run: |
+          state="/Library/Application Support/MeshCoreCompanion/state"
+          before=$(shasum -a 256 "$state/identity.key")
+          cd "meshcore-companion-$VERSION-darwin-arm64"
+          sudo ./install.sh --non-interactive --user "$USER"
+          node ../scripts/smoke-test.mjs 127.0.0.1 5000 30
+          test "$before" = "$(shasum -a 256 "$state/identity.key")"
+      - name: Service log
+        if: always()
+        run: |
+          tail -n 40 /Library/Logs/MeshCoreCompanion/companion.log || true
+          tail -n 20 /Library/Logs/MeshCoreCompanion/stderr.log || true
+      - name: Uninstall
+        run: |
+          sudo "/Library/Application Support/MeshCoreCompanion/bin/uninstall.sh" --purge
+          if sudo launchctl print system/io.github.nasticmc.meshcore-companion >/dev/null 2>&1; then echo "The daemon is still loaded"; exit 1; fi
+          test ! -e "/Library/Application Support/MeshCoreCompanion"
+      - name: The x64 binary runs (Rosetta)
+        run: |
+          if ! arch -x86_64 /usr/bin/true 2>/dev/null; then echo "Rosetta is not available on this runner; skipped"; exit 0; fi
+          tar -xzf "dist/meshcore-companion-$VERSION-darwin-x64.tar.gz"
+          test "$(arch -x86_64 "meshcore-companion-$VERSION-darwin-x64/meshcore-companion" --version)" = "$VERSION"
+
+  install-windows:
+    needs: [version, build]
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v6
+        with:
+          name: build-linux-windows
+          path: dist
+      - name: Install as a Windows service
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Expand-Archive "dist\meshcore-companion-$env:VERSION-win-x64.zip" -DestinationPath .
+          $env:MQTT_URL = 'mqtt://127.0.0.1:1'
+          $env:BRIDGE_SECRET = 'ci'
+          & ".\meshcore-companion-$env:VERSION-win-x64\install.ps1" -NonInteractive
+          $service = Get-Service MeshCoreCompanion
+          if ($service.Status -ne 'Running') { throw "Service is $($service.Status)" }
+          if ($service.StartType -ne 'Automatic') { throw "Start type is $($service.StartType)" }
+          $version = & "$env:ProgramFiles\MeshCoreCompanion\meshcore-companion.exe" --version
+          if ($version -ne $env:VERSION) { throw "Version $version" }
+          Get-NetFirewallRule -Name MeshCoreCompanion-TCP | Format-List DisplayName, Enabled, Profile, Direction, Action
+          icacls "$env:ProgramData\MeshCoreCompanion"
+      - name: An app can connect over the LAN address
+        shell: powershell
+        run: |
+          $lan = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -ne '127.0.0.1' -and $_.PrefixOrigin -ne 'WellKnown' } | Select-Object -First 1).IPAddress
+          node scripts/smoke-test.mjs $lan 5000 30
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Upgrade keeps the identity
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $key = "$env:ProgramData\MeshCoreCompanion\state\identity.key"
+          $before = (Get-FileHash $key).Hash
+          & ".\meshcore-companion-$env:VERSION-win-x64\install.ps1" -NonInteractive
+          node scripts/smoke-test.mjs 127.0.0.1 5000 30
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if ((Get-FileHash $key).Hash -ne $before) { throw 'The identity changed' }
+      - name: Service log
+        if: always()
+        shell: powershell
+        run: |
+          Get-Content -Tail 40 "$env:ProgramData\MeshCoreCompanion\logs\companion.log" -ErrorAction SilentlyContinue
+          Get-ChildItem "$env:ProgramData\MeshCoreCompanion\logs" -ErrorAction SilentlyContinue | ForEach-Object { "--- $($_.Name)"; Get-Content -Tail 10 $_.FullName }
+      - name: Uninstall
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & "$env:ProgramFiles\MeshCoreCompanion\uninstall.ps1" -Purge
+          if (Get-Service MeshCoreCompanion -ErrorAction SilentlyContinue) { throw 'The service is still registered' }
+          if (Test-Path "$env:ProgramData\MeshCoreCompanion") { throw 'The data folder is still there' }
+          if (Get-NetFirewallRule -Name MeshCoreCompanion-TCP -ErrorAction SilentlyContinue) { throw 'The firewall rule is still there' }
+
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [version, test, install-linux, install-macos, install-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: build-*
+          merge-multiple: true
+          path: dist
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: Publish the release
+        run: |
+          tag="v$VERSION"
+          cat > notes.md <<EOF
+          Standalone builds of the MeshCore virtual companion: no Node.js needed.
+
+          | System | Download | Install |
+          | --- | --- | --- |
+          | Windows 10/11 (x64) | \`meshcore-companion-$VERSION-win-x64.zip\` | Extract, double-click \`install.cmd\` |
+          | macOS (Apple silicon) | \`meshcore-companion-$VERSION-darwin-arm64.tar.gz\` | Extract, \`sudo ./install.sh\` |
+          | macOS (Intel) | \`meshcore-companion-$VERSION-darwin-x64.tar.gz\` | Extract, \`sudo ./install.sh\` |
+          | Linux (x64) | \`meshcore-companion-$VERSION-linux-x64.tar.gz\` | Extract, \`sudo ./install.sh\` |
+          | Linux (arm64, e.g. Raspberry Pi OS 64-bit) | \`meshcore-companion-$VERSION-linux-arm64.tar.gz\` | Extract, \`sudo ./install.sh\` |
+          | Anything with Node.js 20+ | \`meshcore-companion-$VERSION.cjs\` | \`node meshcore-companion-$VERSION.cjs --config companion.env\` |
+
+          The installers set it up as a service that starts at boot and listens on the LAN, and keep the settings and node identity when upgrading. See the README for details. Check downloads against \`SHA256SUMS.txt\`.
+          EOF
+          gh release create "$tag" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$tag" --notes-file notes.md

@@ -7,9 +7,10 @@
     "test": "test"
   },
   "scripts": {
-    "test": "node --test",
+    "test": "node --test test/*.test.js",
+    "build": "node scripts/build.mjs",
     "start": "node src/main.js",
-    "companion": "node src/companion-main.js"
+    "companion": "node src/bin.js"
   },
   "repository": {
     "type": "git",
@@ -30,6 +31,8 @@
     "mqtt": "^5.16.1"
   },
   "devDependencies": {
-    "aedes": "^1.2.0"
+    "aedes": "^1.2.0",
+    "esbuild": "^0.28.2",
+    "postject": "^1.0.0-alpha.6"
   }
 }

@@ -1,4 +1,5 @@
 import { randomBytes, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
+import { hasPrivateMode } from './fs-safety.js';
 import { openSync, readFileSync, writeFileSync, closeSync, fstatSync, fsyncSync, constants } from 'node:fs';
 
 const PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
@@ -17,7 +18,7 @@ export function loadOrCreateIdentity(path) {
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
     try {
       const st = fstatSync(fd);
-      if (!st.isFile() || (st.mode & 0o077)) throw new Error('Insecure identity file permissions');
+      if (!st.isFile() || !hasPrivateMode(st)) throw new Error('Insecure identity file permissions');
       return fromSeed(readFileSync(fd));
     } finally { closeSync(fd); }
   }
